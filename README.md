@@ -113,6 +113,8 @@ Pages that failed in an earlier run are retried automatically unless you pass `-
 leak_capture/
 ├── _capture_state.json        progress, used for resume
 ├── _capture_index.csv         one row per page, with hashes (semicolon-separated)
+├── _file_list.csv             one row per file listed on any page, with its folder and URL (semicolon-separated);
+│                              if missing at start, it is rebuilt from the __page.json files already saved
 ├── _capture.log
 ├── _session_20261209T101500Z.json   start time, Tor exit IP, browser version, operator
 ├── __page.png                 the start page

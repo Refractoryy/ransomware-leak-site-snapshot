@@ -53,7 +53,7 @@ try:
 except ImportError:  # some minimal Linux Pythons ship without Tk; the menu is then skipped
     tk = None
 
-__version__ = "1.2"
+__version__ = "1.3"
 
 # Names of the files written in each folder. The "__" prefix keeps them apart
 # from screenshots already there and from directory names on the remote site.
@@ -64,7 +64,13 @@ META_NAME = "__page.json"
 
 STATE_FILE = "_capture_state.json"
 INDEX_FILE = "_capture_index.csv"
+FILE_LIST = "_file_list.csv"    # one row per file seen in a listing (never downloaded)
 LOG_FILE = "_capture.log"
+
+INDEX_HEADER = ["timestamp_utc", "url", "relative_path", "http_status", "local_folder",
+                "screenshot", "screenshot_sha256", "html", "html_sha256", "metadata",
+                "subfolder_count", "file_count"]
+FILE_LIST_HEADER = ["timestamp_utc", "remote_folder", "local_folder", "file_name", "url", "link_text"]
 
 # The server refused access. Logged once, never retried.
 DENIED = {401, 402, 403, 407, 451}
@@ -590,7 +596,7 @@ class Archiver:
         }
 
     def _save(self, rel: str, snap: dict, local: list[str]) -> None:
-        """Write PNG, HTML, DOM and JSON to the local folder and add a line to the CSV index."""
+        """Write PNG, HTML, DOM and JSON to the local folder and add rows to the CSV files."""
         folder = self.cfg.dest.joinpath(*local)
         os.makedirs(long_path(folder), exist_ok=True)
         now = utc_now()
@@ -624,21 +630,68 @@ class Archiver:
         }
         meta_name = write_new(folder, META_NAME,
                               json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"), stamp)
-        self._append_index([now.isoformat(), snap["url"], rel, snap["status"], "/".join(local),
-                            names["png"], hashes["png"], names["html"], hashes["html"], meta_name,
-                            len(snap["subdirs"]), len(snap["files"])])
+        self._append_csv(INDEX_FILE, INDEX_HEADER, [[
+            now.isoformat(), snap["url"], rel, snap["status"], "/".join(local),
+            names["png"], hashes["png"], names["html"], hashes["html"], meta_name,
+            len(snap["subdirs"]), len(snap["files"])]])
+        self._append_csv(FILE_LIST, FILE_LIST_HEADER, [
+            [now.isoformat(), "/" + rel, "/".join(local), item["name"], item["url"], item["link_text"]]
+            for item in snap["files"]])
 
-    def _append_index(self, row: list) -> None:
-        """Add one row to the CSV index, writing the header if the file is new."""
-        path = long_path(self.cfg.dest / INDEX_FILE)
+    def _append_csv(self, name: str, header: list[str], rows: list[list]) -> None:
+        """Append rows to a CSV in the output folder, writing the header if the file is new."""
+        path = long_path(self.cfg.dest / name)
         is_new = not os.path.exists(path)
+        if not rows and not is_new:
+            return
         with open(path, "a", newline="", encoding="utf-8-sig") as handle:
             writer = csv.writer(handle, delimiter=";")
             if is_new:
-                writer.writerow(["timestamp_utc", "url", "relative_path", "http_status", "local_folder",
-                                 "screenshot", "screenshot_sha256", "html", "html_sha256", "metadata",
-                                 "subfolder_count", "file_count"])
-            writer.writerow(row)
+                writer.writerow(header)
+            writer.writerows(rows)
+
+    def backfill_file_list(self) -> None:
+        """Build the file list from the __page.json records already on disk, if it does not exist yet.
+
+        Output folders started before the file list existed are resumed without
+        their earlier pages, so those rows are rebuilt from the JSON records.
+        The file is written under a temporary name and renamed when complete,
+        so an interrupted rebuild is simply done again on the next run.
+        """
+        target = long_path(self.cfg.dest / FILE_LIST)
+        base = long_path(self.cfg.dest)
+        if os.path.exists(target) or not os.path.isdir(base):
+            return
+        stem, ext = os.path.splitext(META_NAME)
+        pattern = re.compile(re.escape(stem) + r"(_\d{8}T\d{6}Z(_\d+)?)?" + re.escape(ext) + "$")
+        rows, records = [], 0
+        for root, _dirs, files in os.walk(base):
+            local = os.path.relpath(root, base).replace(os.sep, "/")
+            local = "" if local == "." else local
+            for name in files:
+                if not pattern.match(name):
+                    continue
+                try:
+                    with open(os.path.join(root, name), "r", encoding="utf-8") as handle:
+                        meta = json.load(handle)
+                    listed = meta["files_listed_not_downloaded"]
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    log.warning("File list rebuild: skipped %s/%s (%s)", local or ".", name, exc)
+                    continue
+                records += 1
+                for item in listed:
+                    rows.append([meta.get("captured_utc", ""), "/" + meta.get("relative_path", ""), local,
+                                 item.get("name", ""), item.get("url", ""), item.get("link_text", "")])
+        if not records:
+            return
+        rows.sort(key=lambda row: (row[0], row[1]))
+        tmp = target + ".tmp"
+        with open(tmp, "w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.writer(handle, delimiter=";")
+            writer.writerow(FILE_LIST_HEADER)
+            writer.writerows(rows)
+        replace_with_retry(tmp, target)
+        log.info("Rebuilt %s from %d earlier page records: %d files.", FILE_LIST, records, len(rows))
 
     def capture_with_retries(self, rel: str) -> Outcome:
         """Call capture() up to --attempts times, with growing pauses and a browser restart if it died."""
@@ -750,6 +803,7 @@ class Archiver:
         """Full run: start the browser, check Tor, crawl, save. Returns the process exit code."""
         if not self.prepare_state():
             return 1
+        self.backfill_file_list()
         code = 0
         with sync_playwright() as playwright:
             self.session = BrowserSession(playwright, self.cfg)
