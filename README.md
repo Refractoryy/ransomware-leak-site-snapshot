@@ -177,7 +177,7 @@ A window asks what you want to do:
 | **Capture** | The capture options: start URL, output folder, Tor, timeouts and the rest of the [options](#options). |
 | **Download files from a capture** | Only what download mode needs: the output folder of an earlier capture, the current start URL (it can stay empty and be given later), layout, download folder and the Tor settings. Then the [selection window](#selective-download) opens. |
 
-Each form has a Browse button for folders, a Back button and a Start button. The window closes when you press Start, and the log shows in the console. Questions asked during the run (resuming a capture that started from a different path, the `--pause-first` wait) appear as dialog boxes, not in the console. When the run ends, the console stays open until you press Enter.
+Each form has a Browse button for folders, a Back button and a Start button. The window closes when you press Start, and the log shows in the console. Questions asked during the run (resuming a capture that started from a different path, the `--pause-first` wait) appear as dialog boxes, not in the console. When the run ends, a pop-up says how it went (finished, stopped with work left, stopped by you, Tor unreachable or an error) with the totals and the path of the log; the console then stays open until you press Enter.
 
 > [!TIP]
 > A double-click uses the Python that Windows associates with `.py` files, not the one in `.venv`, so it only works if Playwright is installed there too (`py -m pip install playwright` and `py -m playwright install chromium`). Otherwise activate `.venv` and run the command above.

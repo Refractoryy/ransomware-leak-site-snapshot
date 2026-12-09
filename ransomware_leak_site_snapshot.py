@@ -101,6 +101,8 @@ log = logging.getLogger("ransomware_leak_site_snapshot")
 # True when the run was started from the menu window: questions asked during the
 # run then appear as dialog boxes instead of in the console.
 GUI_PROMPTS = False
+# Filled at the end of a capture or download, shown in the closing pop-up.
+RUN_SUMMARY: dict = {"lines": [], "complete": False}
 
 
 def _dialog(show):
@@ -1019,12 +1021,15 @@ class Archiver:
     def _summary(self) -> None:
         """Log what this run did and what is left."""
         state = self.state
-        log.info("This run: %s",
-                 ", ".join(f"{k}={v}" for k, v in sorted(self.counts.items())) or "no pages processed")
-        log.info("Total: %d captured, %d queued, %d failed, %d skipped.",
-                 len(state.captured), len(state.queue), len(state.failed), len(state.skipped))
-        if not state.queue and not state.failed:
+        lines = [f"This run: {', '.join(f'{k}={v}' for k, v in sorted(self.counts.items())) or 'no pages processed'}",
+                 f"Total: {len(state.captured)} captured, {len(state.queue)} queued, "
+                 f"{len(state.failed)} failed, {len(state.skipped)} skipped."]
+        for line in lines:
+            log.info(line)
+        complete = not state.queue and not state.failed
+        if complete:
             log.info("Capture complete.")
+        RUN_SUMMARY.update(lines=lines, complete=complete)
 
     def write_session_record(self, tor_info: dict | None, folder: Path | None = None,
                              extra: dict | None = None) -> None:
@@ -1289,11 +1294,14 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
                 except OSError as exc:
                     log.error("Could not save download state: %s", exc)
                 self.session.close()
-        log.info("This run: %s", ", ".join(f"{k}={v}" for k, v in sorted(self.counts.items()))
-                 or "no files processed")
         left = len(self.dstate.pending["files"])
-        log.info("Manifest: %s%s", self.root / DOWNLOAD_MANIFEST,
-                 f" | {left} files not downloaded yet (select them again to retry)" if left else "")
+        lines = [f"This run: {', '.join(f'{k}={v}' for k, v in sorted(self.counts.items())) or 'no files processed'}",
+                 f"Manifest: {self.root / DOWNLOAD_MANIFEST}"]
+        if left:
+            lines.append(f"{left} files not downloaded yet (select them again to retry).")
+        for line in lines:
+            log.info(line)
+        RUN_SUMMARY.update(lines=lines, complete=not left)
         return code
 
     def download_all(self, todo: list[str]) -> None:
@@ -1994,18 +2002,33 @@ def main() -> int:
     dest = Path(ask_dest(args.dest))
     os.makedirs(long_path(dest), exist_ok=True)
     setup_logging(dest, args.verbose)
-    if args.download:
-        return finish(download_main(args, dest), from_menu)
+    if not from_menu:
+        return run_mode(args, dest, from_menu)
+    try:
+        code = run_mode(args, dest, from_menu)
+    except Exception:  # pylint: disable=broad-exception-caught  # tell the user before the window closes
+        log.exception("Stopped by an unexpected error.")
+        code = 1
+    except SystemExit as exc:   # e.g. the Tor check failed
+        if exc.code not in (None, 0) and not isinstance(exc.code, int):
+            log.error("%s", exc.code)
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+    return finish(code, from_menu, dest, "download" if args.download else "capture")
 
+
+def run_mode(args: argparse.Namespace, dest: Path, from_menu: bool) -> int:
+    """Run the capture or the download chosen in args. Returns the process exit code."""
+    if args.download:
+        return download_main(args, dest)
     url = ask_url(args.url, confirm_clearnet=not from_menu)
     port = args.tor_port or find_tor_port(args.tor_host)
     if not port:
         log.error("No Tor proxy on %s:9150 or :9050. Start Tor Browser, click Connect, then run this again.",
                   args.tor_host)
-        return finish(2, from_menu)
+        return 2
     cfg = make_config(args, url, dest, port)
     log.info("ransomware_leak_site_snapshot %s | output: %s | proxy: %s", __version__, dest, cfg.proxy)
-    return finish(Archiver(cfg).run(), from_menu)
+    return Archiver(cfg).run()
 
 
 def make_config(args: argparse.Namespace, url: str, dest: Path, port: int) -> Config:
@@ -2063,10 +2086,33 @@ def download_main(args: argparse.Namespace, dest: Path) -> int:
     return Downloader(cfg, inventory, request).run()
 
 
-def finish(code: int, from_menu: bool) -> int:
-    """When started from the menu (often a double-click), keep the console open so the log can be read."""
-    if from_menu:
-        input("\nDone. Press ENTER to close this window...")
+def finish(code: int, from_menu: bool, dest: Path, mode: str) -> int:
+    """When started from the menu (often a double-click): say in a pop-up how the run ended,
+    then keep the console open so the log can be read."""
+    if not from_menu:
+        return code
+    what = "Capture" if mode == "capture" else "Download"
+    if code == 0 and RUN_SUMMARY["complete"]:
+        kind, head = "info", f"{what} finished."
+    elif code == 0 and RUN_SUMMARY["lines"]:
+        kind, head = "warning", f"{what} stopped with work left. Run it again on the same folder to carry on."
+    elif code == 0:
+        kind, head = "info", f"{what} ended: nothing was done."
+    elif code == 130:
+        kind, head = "warning", f"{what} stopped by you (Ctrl+C). Progress is saved: run it again to resume."
+    elif code == 2:
+        kind, head = "error", f"{what} stopped: Tor is not reachable. Progress is saved: start Tor and run it again."
+    else:
+        kind, head = "error", f"{what} stopped before finishing. The console and the log say why."
+    message = "\n\n".join([head, "\n".join(RUN_SUMMARY["lines"]), f"Log: {dest / LOG_FILE}"]
+                          ).replace("\n\n\n\n", "\n\n")
+    show = {"info": messagebox.showinfo, "warning": messagebox.showwarning, "error": messagebox.showerror}[kind]
+    try:
+        _dialog(lambda root: (root.bell(), show(f"ransomware-leak-site-snapshot: {what.lower()}",
+                                                message, parent=root)))
+    except tk.TclError as exc:   # no display: the console message below is still there
+        log.debug("Could not show the closing pop-up: %s", exc)
+    input("\nDone. Press ENTER to close this window...")
     return code
 
 
