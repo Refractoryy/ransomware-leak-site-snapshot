@@ -1,3 +1,9 @@
+### Disclaimer
+
+This project is provided for informational purposes only, as is, without any warranty. The author accepts no liability for how it is used or for any damage that follows from its use.
+
+Use it only on systems and data you are authorised to access, for example under a signed incident response engagement, and check the laws that apply to you before you run it. Visiting a leak site and keeping copies of its pages may have legal implications in your jurisdiction.
+
 # ransomware-leak-site-snapshot
 
 Documents a ransomware leak site on Tor: takes a full-page screenshot and saves the HTML of every directory page under a start URL, and rebuilds the same folder tree locally. The leaked files themselves are never downloaded.
@@ -136,9 +142,3 @@ When a proxy is set, Chromium starts with `--host-resolver-rules="MAP * ~NOTFOUN
 - Full-page screenshots of very long listings can hit Chromium's size limit. When that happens the script falls back to the visible area and notes it in the JSON.
 - A page interrupted halfway through saving is captured again on resume. The second copy gets a timestamp suffix next to the first.
 - Pages are fetched one at a time. Over Tor, expect a few seconds per page.
-
-## Disclaimer
-
-This project is provided for informational purposes only, as is, without any warranty. The author accepts no liability for how it is used or for any damage that follows from its use.
-
-Use it only on systems and data you are authorised to access, for example under a signed incident response engagement, and check the laws that apply to you before you run it. Visiting a leak site and keeping copies of its pages may have legal implications in your jurisdiction.
