@@ -1807,75 +1807,132 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# Options that only make sense in one of the two modes; the menu shows each form with its own.
+CAPTURE_ONLY = {"max_depth", "max_pages", "no_js", "extensionless_dirs", "no_retry_failed"}
+DOWNLOAD_ONLY = {"selection", "layout", "download_dir", "redownload"}
+MENU_HELP = {   # wording for the download form, where the generic help would mislead
+    "dest": "output folder of an earlier capture",
+    "url": "start URL of the site now; can stay empty, it is asked in the selection window",
+}
+
+
 def menu(parser: argparse.ArgumentParser) -> list[str] | None:  # pylint: disable=too-many-statements
-    """Window with one field or checkbox per command-line option.
+    """Window that asks first what to do (capture or download), then shows that mode's options.
 
     Returns the equivalent argument list, or None if the window was closed.
     Built from the parser itself, so a new option shows up here without extra code.
     """
     root = tk.Tk()
     root.title(f"ransomware-leak-site-snapshot {__version__}")
-    frame = ttk.Frame(root, padding=12)
-    frame.grid(sticky="nsew")
     root.columnconfigure(0, weight=1)
-    frame.columnconfigure(1, weight=1)
-    fields: dict[str, tuple] = {}
-    row = 0
-    actions = [a for a in parser._actions if a.dest != "help"]  # pylint: disable=protected-access
-    actions.sort(key=lambda a: a.nargs == 0)   # text fields first, checkboxes after
-    for action in actions:
-        flag = max(action.option_strings, key=len)
-        help_text = action.help.replace(" (asked at startup if omitted)", "")
-        if action.nargs == 0:      # store_true
-            var = tk.BooleanVar(value=False)
-            ttk.Checkbutton(frame, text=f"{flag}   {help_text}", variable=var).grid(
-                row=row, column=0, columnspan=3, sticky="w", pady=1)
-        else:
-            var = tk.StringVar(value="" if action.default is None else str(action.default))
-            ttk.Label(frame, text=flag).grid(row=row, column=0, sticky="w", padx=(0, 8))
-            ttk.Entry(frame, textvariable=var, width=70).grid(row=row, column=1, sticky="we")
-            if action.dest == "dest":
-                ttk.Button(frame, text="Browse...",
-                           command=lambda v=var: v.set(filedialog.askdirectory() or v.get())).grid(
-                               row=row, column=2, padx=(6, 0))
-            row += 1
-            ttk.Label(frame, text=help_text, foreground="gray").grid(row=row, column=1, sticky="w", pady=(0, 4))
-        fields[flag] = (action, var)
-        row += 1
-
     result: list[list[str]] = []
 
-    def start():
-        argv = []
-        for flag, (action, var) in fields.items():
-            value = var.get()
-            if action.nargs == 0:
-                if value:
-                    argv.append(flag)
-            elif value.strip() and value.strip() != str(action.default):
-                argv += [flag, value.strip()]
-        url = fields["--url"][1].get().strip()
-        parts = urlsplit(url)
-        if fields["--download"][1].get() and not url:
-            pass    # download mode: the URL is asked in the selection window
-        elif parts.scheme not in ("http", "https") or not parts.netloc:
-            messagebox.showerror("Start URL", "Enter a URL starting with http:// or https://")
-            return
-        if not parts.hostname.endswith(".onion") and not messagebox.askyesno(
-                "Start URL", f"'{parts.hostname}' is not a .onion address. Use it over Tor anyway?"):
-            return
-        if not fields["--dest"][1].get().strip():
-            messagebox.showerror("Output folder", "Choose an output folder.")
-            return
-        try:
-            parser.parse_args(argv)
-        except SystemExit:
-            messagebox.showerror("Options", "A numeric field has an invalid value. Details are in the console.")
-            return
-        result.append(argv)
-        root.destroy()
+    def clear() -> ttk.Frame:
+        for widget in root.winfo_children():
+            widget.destroy()
+        frame = ttk.Frame(root, padding=16)
+        frame.grid(sticky="nsew")
+        frame.columnconfigure(1, weight=1)
+        return frame
 
-    ttk.Button(frame, text="Start", command=start).grid(row=row, column=1, sticky="e", pady=(10, 0))
+    def show_choice() -> None:
+        frame = clear()
+        ttk.Label(frame, text="What do you want to do?", font=("TkDefaultFont", 11, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
+        choices = [
+            ("Capture", "capture",
+             "Screenshot and save every directory page of a leak site, and list its files.\n"
+             "Never downloads the files."),
+            ("Download files from a capture", "download",
+             "Open an earlier capture, choose files by folder, type or name, and download only those.\n"
+             "Files are only saved: never opened, run or extracted."),
+        ]
+        for row, (label, mode, text) in enumerate(choices, 1):
+            ttk.Button(frame, text=label, width=30, command=lambda m=mode: show_form(m)).grid(
+                row=row, column=0, sticky="nw", pady=6, padx=(0, 12))
+            ttk.Label(frame, text=text, foreground="gray").grid(row=row, column=1, sticky="w", pady=6)
+
+    def show_form(mode: str) -> None:  # pylint: disable=too-many-statements,too-many-locals
+        frame = clear()
+        title = "Capture" if mode == "capture" else "Download files from a capture"
+        ttk.Label(frame, text=title, font=("TkDefaultFont", 11, "bold")).grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+        hidden = {"help", "download"} | (DOWNLOAD_ONLY if mode == "capture" else CAPTURE_ONLY)
+        actions = [a for a in parser._actions if a.dest not in hidden]  # pylint: disable=protected-access
+        actions.sort(key=lambda a: a.nargs == 0)   # text fields first, checkboxes after
+        fields: dict[str, tuple] = {}
+        row = 1
+        for action in actions:
+            flag = max(action.option_strings, key=len)
+            help_text = action.help.replace(" (asked at startup if omitted)", "").replace("download mode: ", "")
+            if mode == "download":
+                help_text = MENU_HELP.get(action.dest, help_text)
+            if action.nargs == 0:      # store_true
+                var = tk.BooleanVar(value=False)
+                ttk.Checkbutton(frame, text=f"{flag}   {help_text}", variable=var).grid(
+                    row=row, column=0, columnspan=3, sticky="w", pady=1)
+            else:
+                var = tk.StringVar(value="" if action.default is None else str(action.default))
+                ttk.Label(frame, text=flag).grid(row=row, column=0, sticky="w", padx=(0, 8))
+                if action.choices:
+                    ttk.Combobox(frame, textvariable=var, values=["", *action.choices], state="readonly",
+                                 width=20).grid(row=row, column=1, sticky="w")
+                else:
+                    ttk.Entry(frame, textvariable=var, width=70).grid(row=row, column=1, sticky="we")
+                if action.dest in ("dest", "download_dir"):
+                    ttk.Button(frame, text="Browse...",
+                               command=lambda v=var: v.set(filedialog.askdirectory() or v.get())).grid(
+                                   row=row, column=2, padx=(6, 0))
+                elif action.dest == "selection":
+                    ttk.Button(frame, text="Browse...", command=lambda v=var: v.set(
+                        filedialog.askopenfilename(filetypes=[("Groups", "*.json *.txt")]) or v.get())).grid(
+                            row=row, column=2, padx=(6, 0))
+                row += 1
+                ttk.Label(frame, text=help_text, foreground="gray").grid(row=row, column=1, sticky="w",
+                                                                        pady=(0, 4))
+            fields[flag] = (action, var)
+            row += 1
+
+        def start() -> None:
+            argv = ["--download"] if mode == "download" else []
+            for flag, (action, var) in fields.items():
+                value = var.get()
+                if action.nargs == 0:
+                    if value:
+                        argv.append(flag)
+                elif value.strip() and value.strip() != str(action.default):
+                    argv += [flag, value.strip()]
+            url = fields["--url"][1].get().strip()
+            if url or mode == "capture":    # download mode may leave it for the selection window
+                parts = urlsplit(url)
+                if parts.scheme not in ("http", "https") or not parts.netloc:
+                    messagebox.showerror("Start URL", "Enter a URL starting with http:// or https://")
+                    return
+                if not parts.hostname.endswith(".onion") and not messagebox.askyesno(
+                        "Start URL", f"'{parts.hostname}' is not a .onion address. Use it over Tor anyway?"):
+                    return
+            dest = fields["--dest"][1].get().strip()
+            if not dest:
+                messagebox.showerror("Output folder", "Choose an output folder.")
+                return
+            if mode == "download" and not os.path.isdir(dest):
+                messagebox.showerror("Output folder", "That folder does not exist. Choose the output folder "
+                                     "of an earlier capture.")
+                return
+            try:
+                parser.parse_args(argv)
+            except SystemExit:
+                messagebox.showerror("Options", "A field has an invalid value. Details are in the console.")
+                return
+            result.append(argv)
+            root.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=row, column=0, columnspan=3, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="Back", command=show_choice).pack(side="right")
+        ttk.Button(buttons, text="Start", command=start).pack(side="right", padx=6)
+
+    show_choice()
     root.mainloop()
     return result[0] if result else None
 

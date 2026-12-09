@@ -83,7 +83,12 @@ python ransomware_leak_site_snapshot.py
 
 A double-click uses the Python that Windows associates with `.py` files, not the one in `.venv`, so it only works if Playwright is installed there too (`py -m pip install playwright` and `py -m playwright install chromium`). Otherwise activate `.venv` and run the command above.
 
-A window opens with a field or checkbox for every option listed below, a Browse button for the output folder and a Start button. The window closes when you press Start, and the crawl log shows in the console. When the run ends, the console stays open until you press Enter.
+A window asks what you want to do:
+
+- **Capture**: shows the capture options (start URL, output folder, Tor, timeouts and the rest of the table below).
+- **Download files from a capture**: shows only what download mode needs: the output folder of an earlier capture, the current start URL (it can stay empty and be given later), layout, download folder and the Tor settings. Then the selection window opens, see [Selective download](#selective-download).
+
+Each form has a Browse button for folders, a Back button and a Start button. The window closes when you press Start, and the log shows in the console. When the run ends, the console stays open until you press Enter.
 
 On Linux the menu needs Tk (`sudo apt install python3-tk` on Debian and Ubuntu). Without it, the script falls back to asking for the URL and folder in the console.
 
@@ -176,7 +181,7 @@ After a capture, the output folder holds the whole tree: every folder and every 
 python ransomware_leak_site_snapshot.py --download --dest "D:\cases\acme\leak_capture"
 ```
 
-From the menu, tick `--download`, choose the output folder of the capture and press Start. The URL can stay empty: it is asked later.
+From the menu, press **Download files from a capture**, choose the output folder of the capture and press Start. The URL can stay empty: it is asked later.
 
 A window shows the folder tree:
 
