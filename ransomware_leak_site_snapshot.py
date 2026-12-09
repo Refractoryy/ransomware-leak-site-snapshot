@@ -98,6 +98,40 @@ RETRY = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 
 log = logging.getLogger("ransomware_leak_site_snapshot")
 
+# True when the run was started from the menu window: questions asked during the
+# run then appear as dialog boxes instead of in the console.
+GUI_PROMPTS = False
+
+
+def _dialog(show):
+    """Run a messagebox call on a hidden, topmost Tk root so it is not lost behind other windows."""
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        return show(root)
+    finally:
+        root.destroy()
+
+
+def ask_yes_no(title: str, question: str) -> bool:
+    """Yes/no question: a dialog box when started from the menu, otherwise a console prompt (default No)."""
+    if GUI_PROMPTS and tk is not None:
+        log.info("%s (answer in the dialog box)", question)
+        answer = _dialog(lambda root: messagebox.askyesno(title, question, default="no", parent=root))
+        log.info("  Answer: %s", "yes" if answer else "no")
+        return answer
+    return input(f"{question} [y/N] ").strip().lower() == "y"
+
+
+def wait_for_user(title: str, message: str) -> None:
+    """Hold until the user confirms: an OK dialog from the menu, otherwise ENTER in the console."""
+    if GUI_PROMPTS and tk is not None:
+        log.info("%s (click OK in the dialog box)", message)
+        _dialog(lambda root: messagebox.showinfo(title, message, parent=root))
+        return
+    input(f"\n{message} Press ENTER to continue... ")
+
 
 # --------------------------------------------------------------------------- #
 # Files and paths
@@ -877,7 +911,12 @@ class Archiver:
             if state.origin["prefix"] and state.origin["prefix"] != self.scope.prefix:
                 log.warning("Start path differs from the previous run (%s -> %s).",
                             state.origin["prefix"], self.scope.prefix)
-                if input("Carry on with the existing state? [y/N] ").strip().lower() != "y":
+                if not ask_yes_no("Resume earlier capture?",
+                                  f"This output folder already holds a capture that started from "
+                                  f"{state.origin['prefix']}, but this run starts from {self.scope.prefix}.\n\n"
+                                  f"Carry on with the existing state (keep what was captured and "
+                                  f"continue its queue)?"):
+                    log.info("Stopped: choose another output folder or the earlier start URL.")
                     return False
             log.info("Resuming: %d captured, %d queued, %d failed, %d skipped.",
                      len(state.captured), len(state.queue), len(state.failed), len(state.skipped))
@@ -957,8 +996,9 @@ class Archiver:
                 self.write_session_record(tor_info)
                 if self.cfg.pause_first:
                     self.session.page.goto(self.scope.start_url, wait_until="domcontentloaded")
-                    input("\nStart page is open. Once the directory listing is visible, "
-                          "press ENTER to start the capture... ")
+                    wait_for_user("Start page open",
+                                  "The start page is open in the browser. Once the directory listing "
+                                  "is visible, confirm to start the capture.")
                     self.session.remember_storage()
                 self.crawl()
             except KeyboardInterrupt:
@@ -1230,8 +1270,9 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
                     "mode": "download", "layout": req.layout, "files_requested": len(todo)})
                 if self.cfg.pause_first:
                     self.session.page.goto(self.scope.start_url, wait_until="domcontentloaded")
-                    input("\nStart page is open. Once the site lets you in, press ENTER to start "
-                          "downloading (JavaScript will then be switched off)... ")
+                    wait_for_user("Start page open",
+                                  "The start page is open in the browser. Once the site lets you in, "
+                                  "confirm to start downloading (JavaScript will then be switched off).")
                     self.session.remember_storage()
                     self.session.downloads = True
                     self.session.restart()
@@ -1939,8 +1980,10 @@ def menu(parser: argparse.ArgumentParser) -> list[str] | None:  # pylint: disabl
 
 def main() -> int:
     """No arguments: show the menu. Otherwise a one-shot run from the command line."""
+    global GUI_PROMPTS  # pylint: disable=global-statement
     parser = build_parser()
     from_menu = len(sys.argv) == 1 and tk is not None
+    GUI_PROMPTS = from_menu
     if from_menu:
         argv = menu(parser)
         if argv is None:
@@ -1994,7 +2037,8 @@ def download_main(args: argparse.Namespace, dest: Path) -> int:
         prefix = Scope(url).prefix
         if inventory.prefix and prefix != inventory.prefix:
             log.warning("Start path differs from the capture (%s -> %s).", inventory.prefix, prefix)
-            if input("Look for the files below the new path? [y/N] ").strip().lower() != "y":
+            if not ask_yes_no("Different start path", f"The capture started from {inventory.prefix}, "
+                              f"this download from {prefix}. Look for the files below the new path?"):
                 return 1
         request = DownloadRequest(url=url, layout=layout, root=root, rels=rels, redownload=args.redownload)
     else:
