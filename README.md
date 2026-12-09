@@ -271,6 +271,7 @@ leak_capture/
 ├── _capture_index.csv         one row per page, with hashes (semicolon-separated)
 ├── _file_list.csv             one row per file listed on any page, with its folder and URL (semicolon-separated);
 │                              if missing at start, it is rebuilt from the __page.json files already saved
+├── _tree.csv                  the whole site in one table: every folder and file, with status (see below)
 ├── _capture.log
 ├── _session_20261209T101500Z.json   start time, Tor exit IP, browser version, operator
 ├── __page.png                 the start page
@@ -294,6 +295,20 @@ leak_capture/
     └── flat/                  layout 2: every chosen file in one folder
         └── invoice.pdf
 ```
+
+### `_tree.csv`: the whole site in one table
+
+One row per folder and per file, in tree order: each folder comes first, then its files, then its subfolders, so filtering on `parent` or on the start of `path` in Excel gives the content of a folder. It is rebuilt from scratch at the start and at the end of every capture or download run (also after Ctrl+C, a Tor outage or an error), from the `__page.json` files, `_capture_state.json` and `__downloads/_download_state.json`. So it is always aligned with them: if it is missing, old or edited by hand it is simply written again, and captures started before it existed get one at their next run. Opening the download window and closing it rebuilds it offline, without Tor. If it is open in Excel when a run tries to rewrite it, the run carries on and logs a warning; close it and it is rewritten at the next start or end of a run.
+
+| Column | Content |
+| --- | --- |
+| `type` | `folder` or `file` |
+| `path`, `parent`, `name`, `depth` | remote path, decoded for reading (`/Finance/2024 Q1/a.pdf`); `url` keeps the exact address |
+| `status` | folders: `captured`, `failed` (retried next run), `queued`, `denied` / `http_error` / `not_html` / `out_of_scope` / `duplicate` / `download_blocked` (skipped, with `reason`), `alias` (same page as another path), `not_followed` (linked but never queued, e.g. past `--max-depth`), `implied` (known only as the parent of something listed); files: `listed` |
+| `local_folder`, `screenshot`, `screenshot_sha256`, `html_sha256`, `http_status`, `captured_utc`, `subfolder_count`, `file_count` | evidence of the captured page |
+| `download`, `download_path`, `download_size`, `download_sha256`, `download_utc` | files: `downloaded (tree)` / `downloaded (flat)` / `pending`, from the download state |
+
+A capture run only sees downloads in the default `__downloads` folder; downloads made with `--download-dir` elsewhere show up when the tree is rebuilt by a download run.
 
 Remote names are adjusted to what Windows allows: forbidden characters become `_`, reserved names like `CON` get a leading `_`, and very long names are shortened with a hash. When two remote folders would land in the same local folder (`Docs/` and `docs/`), the second gets a `~hash` suffix. The original URL is always in `__page.json`.
 

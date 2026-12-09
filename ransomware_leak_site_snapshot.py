@@ -74,11 +74,16 @@ STATE_FILE = "_capture_state.json"
 INDEX_FILE = "_capture_index.csv"
 FILE_LIST = "_file_list.csv"    # one row per file seen in a listing (never downloaded)
 LOG_FILE = "_capture.log"
+TREE_FILE = "_tree.csv"         # every folder and file in one table, rebuilt at the start and end of each run
 
 INDEX_HEADER = ["timestamp_utc", "url", "relative_path", "http_status", "local_folder",
                 "screenshot", "screenshot_sha256", "html", "html_sha256", "metadata",
                 "subfolder_count", "file_count"]
 FILE_LIST_HEADER = ["timestamp_utc", "remote_folder", "local_folder", "file_name", "url", "link_text"]
+TREE_HEADER = ["type", "path", "parent", "name", "depth", "status", "reason", "url", "local_folder",
+               "http_status", "captured_utc", "subfolder_count", "file_count", "screenshot",
+               "screenshot_sha256", "html_sha256", "download", "download_path", "download_size",
+               "download_sha256", "download_utc"]
 
 # Selective download (--download). Files are only saved, never opened.
 DOWNLOAD_DIR = "__downloads"                 # default download root, inside the output folder
@@ -102,7 +107,7 @@ log = logging.getLogger("ransomware_leak_site_snapshot")
 # run then appear as dialog boxes instead of in the console.
 GUI_PROMPTS = False
 # Filled at the end of a capture or download, shown in the closing pop-up.
-RUN_SUMMARY: dict = {"lines": [], "complete": False}
+RUN_SUMMARY: dict = {"lines": [], "complete": False, "tree": ""}
 
 
 def _dialog(show):
@@ -989,6 +994,7 @@ class Archiver:
         if not self.prepare_state():
             return 1
         self.backfill_file_list()
+        write_tree(self.cfg.dest)
         code = 0
         with sync_playwright() as playwright:
             self.session = BrowserSession(playwright, self.cfg)
@@ -1015,6 +1021,7 @@ class Archiver:
                 except OSError as exc:
                     log.error("Could not save state: %s", exc)
                 self.session.close()
+                write_tree(self.cfg.dest)
         self._summary()
         return code
 
@@ -1102,6 +1109,7 @@ class Inventory:
     def __init__(self):
         self.files: dict[str, RemoteFile] = {}
         self.folders: dict[str, str] = {}      # remote folder -> local folder
+        self.pages: dict[str, tuple[str, dict]] = {}   # remote folder -> (local folder, latest page record)
         self.prefix: str | None = None         # start path of the most recent capture
         self.base_url: str | None = None       # start URL of the most recent capture
         self.records = 0
@@ -1120,6 +1128,8 @@ class Inventory:
             when = str(meta.get("captured_utc") or "")
             folder = str(meta.get("relative_path") or "")
             inv.folders.setdefault(folder, local)
+            if folder not in inv.pages or when >= str(inv.pages[folder][1].get("captured_utc") or ""):
+                inv.pages[folder] = (local, {**meta, "_prefix": prefix})
             if when >= latest:
                 latest = when
                 inv.prefix = prefix
@@ -1230,6 +1240,157 @@ class DownloadState:
                                       "done": self.done, "claims": self.claims, "pending": self.pending})
 
 
+def _tree_key(rel: str, is_file: bool) -> list[tuple[int, str]]:
+    """Sort key that puts every folder before its content, its files before its subfolders."""
+    segments = [unquote(x).lower() for x in rel.split("/") if x]
+    if is_file:
+        return [(1, x) for x in segments[:-1]] + [(0, segments[-1])]
+    return [(1, x) for x in segments]
+
+
+def _tree_parent(rel: str) -> str:
+    """Remote folder holding `rel` ("" for the top), or None for the start folder itself."""
+    segments = [x for x in rel.split("/") if x]
+    return "/".join(segments[:-1]) + "/" if len(segments) > 1 else ""
+
+
+def write_tree(dest: Path, download_root: Path | None = None, inventory: "Inventory | None" = None) -> None:
+    """Rebuild _tree.csv: one row per folder and per file, with capture and download status.
+
+    Always rebuilt from scratch from the page records, the capture state and the
+    download state, so it is aligned with them whatever happened before (no file,
+    an old version, a crash). Never stops the run: a failure is only logged.
+    """
+    try:
+        line = _write_tree(dest, download_root or dest / DOWNLOAD_DIR, inventory)
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # a side table must not stop the run
+        log.warning("Could not write %s (%s). If it is open in Excel, close it: it is rebuilt at the next "
+                    "start or end of a run.", TREE_FILE, exc)
+        try:
+            os.remove(long_path(dest / (TREE_FILE + ".tmp")))
+        except OSError:
+            pass
+        return
+    if line:
+        log.info(line)
+        RUN_SUMMARY["tree"] = line
+
+
+def _write_tree(dest: Path, download_root: Path,  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+                inventory: "Inventory | None") -> str | None:
+    """Body of write_tree(). Returns the line for the log, or None if there is nothing to write yet."""
+    inv = inventory or Inventory.load(dest)
+    state_path = dest / STATE_FILE
+    state = State.load(state_path) if os.path.exists(long_path(state_path)) else None
+    if not inv.pages and not state:
+        return None
+    base_url = (state.origin.get("base_url") if state else None) or inv.base_url
+    scope = Scope(base_url) if base_url else None
+    dstate = DownloadState.load(download_root) if os.path.isdir(long_path(download_root)) else None
+    pending = set(dstate.pending.get("files", [])) if dstate else set()
+
+    folders: dict[str, dict] = {}
+
+    def folder(rel: str) -> dict:
+        if rel not in folders:
+            folders[rel] = {"status": "", "reason": "",
+                            "url": scope.absolute(rel) if scope else ""}
+        return folders[rel]
+
+    # Folders seen in page records: captured, plus the subfolders they link to.
+    for rel, (local, meta) in inv.pages.items():
+        row = folder(rel)
+        saved = meta.get("saved_files") or {}
+        row.update(status="captured", reason="", url=str(meta.get("url") or row["url"]), local_folder=local,
+                   http_status=meta.get("http_status", ""), captured_utc=meta.get("captured_utc", ""),
+                   subfolder_count=len(meta.get("subfolders") or []),
+                   file_count=len(meta.get("files_listed_not_downloaded") or []),
+                   screenshot="/".join(x for x in (local, (saved.get("screenshot") or {}).get("name", "")) if x),
+                   screenshot_sha256=(saved.get("screenshot") or {}).get("sha256", ""),
+                   html_sha256=(saved.get("html") or {}).get("sha256", ""))
+        prefix = meta["_prefix"]
+        for sub in meta.get("subfolders") or []:
+            path = urlsplit(normalize(str(sub))).path
+            if path.startswith(prefix) and path != prefix:
+                sub_row = folder(path[len(prefix):])
+                if not sub_row["status"]:
+                    sub_row.update(status="not_followed", url=str(sub),
+                                   reason="linked from a captured page, never queued (e.g. past --max-depth)")
+
+    # Capture state: what was queued, failed or skipped, and pages captured as an alias of another.
+    if state:
+        for rel in state.queue:
+            folder(rel).update(status="queued", reason="waiting in the queue for the next run")
+        for rel, entry in state.failed.items():
+            folder(rel).update(status="failed", url=entry.get("url") or folder(rel)["url"],
+                               reason=f"{entry.get('reason', '')} (failed runs: {entry.get('failed_runs', 1)}; "
+                                      f"retried at the next run)", captured_utc=entry.get("timestamp_utc", ""))
+        for rel, entry in state.skipped.items():
+            folder(rel).update(status=entry.get("outcome", "skipped"), url=entry.get("url") or folder(rel)["url"],
+                               reason=entry.get("reason", ""), captured_utc=entry.get("timestamp_utc", ""))
+        for rel, entry in state.captured.items():
+            row = folder(rel)
+            if entry.get("alias_of") is not None:
+                row.update(status="alias", reason=f"same page as /{unquote(entry['alias_of'])}",
+                           url=entry.get("url") or row["url"], local_folder="/".join(entry.get("local_dir") or []))
+            elif row["status"] != "captured":
+                row.update(status="captured", url=entry.get("url") or row["url"],
+                           local_folder="/".join(entry.get("local_dir") or []),
+                           captured_utc=entry.get("timestamp_utc", ""), reason="page record not found")
+
+    # Every parent of a known folder or file exists too, even if nothing else says so.
+    for rel in list(folders) + [item.folder for item in inv.files.values()]:
+        for parent in folder_ancestors(rel):
+            row = folder(parent)
+            if not row["status"]:
+                row.update(status="implied", reason="known only as the parent of a listed folder or file")
+
+    downloaded: dict[str, list[tuple[str, dict]]] = {}
+    if dstate:
+        for layout in LAYOUTS:
+            for rel, info in dstate.done[layout].items():
+                downloaded.setdefault(rel, []).append((layout, info))
+
+    rows: list[tuple[list, list]] = []
+    for rel, row in folders.items():
+        segments = [x for x in rel.split("/") if x]
+        rows.append((_tree_key(rel, False), [
+            "folder", "/" + unquote(rel), ("/" + unquote(_tree_parent(rel))) if segments else "",
+            unquote(segments[-1]) if segments else "(start folder)", len(segments),
+            row["status"], row["reason"], row["url"], row.get("local_folder", inv.local_folder(rel)),
+            row.get("http_status", ""), row.get("captured_utc", ""), row.get("subfolder_count", ""),
+            row.get("file_count", ""), row.get("screenshot", ""), row.get("screenshot_sha256", ""),
+            row.get("html_sha256", ""), "", "", "", "", ""]))
+    for rel, item in inv.files.items():
+        done = downloaded.get(rel, [])
+        info = done[0][1] if done else {}
+        status = "downloaded (" + "+".join(layout for layout, _ in done) + ")" if done else (
+            "pending" if rel in pending else "")
+        url = scope.absolute(rel) if scope else ""
+        rows.append((_tree_key(rel, True), [
+            "file", "/" + unquote(rel), "/" + unquote(item.folder), item.name, len(rel.split("/")),
+            "listed", "", url, item.local_dir, "", item.captured_utc, "", "", "", "", "",
+            status, info.get("local_path", ""), info.get("size", ""), info.get("sha256", ""),
+            info.get("timestamp_utc", "")]))
+    rows.sort(key=lambda pair: pair[0])
+
+    target = long_path(dest / TREE_FILE)
+    tmp = target + ".tmp"
+    with open(tmp, "w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.writer(handle, delimiter=";")
+        writer.writerow(TREE_HEADER)
+        writer.writerows(row for _key, row in rows)
+    replace_with_retry(tmp, target, attempts=3)   # short: a lock here is usually Excel, which will not let go
+
+    by_status: dict[str, int] = {}
+    for row in folders.values():
+        by_status[row["status"]] = by_status.get(row["status"], 0) + 1
+    n_down = sum(1 for rel in inv.files if rel in downloaded)
+    return (f"{TREE_FILE}: {len(folders)} folders ("
+            + ", ".join(f"{k} {v}" for k, v in sorted(by_status.items(), key=lambda kv: -kv[1]))
+            + f"), {len(inv.files)} files ({n_down} downloaded).")
+
+
 class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
     """Downloads chosen files over Tor. Files are only written to disk: never opened, run or extracted."""
 
@@ -1294,6 +1455,7 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
                 except OSError as exc:
                     log.error("Could not save download state: %s", exc)
                 self.session.close()
+                write_tree(self.cfg.dest, self.root, self.inventory)
         left = len(self.dstate.pending["files"])
         lines = [f"This run: {', '.join(f'{k}={v}' for k, v in sorted(self.counts.items())) or 'no files processed'}",
                  f"Manifest: {self.root / DOWNLOAD_MANIFEST}"]
@@ -2053,6 +2215,7 @@ def download_main(args: argparse.Namespace, dest: Path) -> int:
     log.info("Capture in %s: %d files in %d folders (%d page records).", dest, len(inventory.files),
              len(inventory.all_folders()), inventory.records)
     root = Path(args.download_dir) if args.download_dir else dest / DOWNLOAD_DIR
+    write_tree(dest, root, inventory)
     layout = args.layout or "tree"
     if args.selection:
         rels = load_group(Path(args.selection))
@@ -2104,7 +2267,8 @@ def finish(code: int, from_menu: bool, dest: Path, mode: str) -> int:
         kind, head = "error", f"{what} stopped: Tor is not reachable. Progress is saved: start Tor and run it again."
     else:
         kind, head = "error", f"{what} stopped before finishing. The console and the log say why."
-    message = "\n\n".join([head, "\n".join(RUN_SUMMARY["lines"]), f"Log: {dest / LOG_FILE}"]
+    message = "\n\n".join([head, "\n".join(RUN_SUMMARY["lines"] + [RUN_SUMMARY["tree"]] * bool(RUN_SUMMARY["tree"])),
+                           f"Log: {dest / LOG_FILE}"]
                           ).replace("\n\n\n\n", "\n\n")
     show = {"info": messagebox.showinfo, "warning": messagebox.showwarning, "error": messagebox.showerror}[kind]
     try:
