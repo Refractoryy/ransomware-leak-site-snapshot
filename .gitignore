@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Virtual environments and local test environments
+.venv/
+venv/
+env/
+.env
+
+# Output of the tool, in case it is run inside the repository folder.
+# Captures and downloads may hold leaked data: they must never be committed.
+__page*
+_capture_*
+_capture.log
+_file_list.csv
+_session_*.json
+_selections/
+__downloads/
+_download_*
+*.part
+*.tmp

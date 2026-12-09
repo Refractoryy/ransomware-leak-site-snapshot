@@ -10,20 +10,28 @@ URL, timestamps and SHA-256 hashes. Files are listed in the JSON, never opened.
 Progress is written to disk after every page, so a run can be stopped with
 Ctrl+C and picked up later.
 
+With --download, a separate mode reads a finished capture offline, lets you
+choose files by folder, type, name or saved group, and downloads only those,
+over Tor, from the site's current address. Files are only written to disk:
+never opened, run or extracted.
+
 Run it with no arguments to get a window with every option, or pass options
 on the command line for a one-shot run.
 
 Needs Python 3.9+, `pip install playwright` and `python -m playwright install chromium`.
 
-Disclaimer: provided for informational purposes only, as is, without warranty.
-The author accepts no liability for how it is used. Run it only where you are
-authorised to, and check the law that applies to you first.
+Disclaimer: provided for informational and defensive purposes only, as is,
+without warranty. The author accepts no liability for how it is used. Use it
+only with written authorisation and a lawful basis, check the law that applies
+to you first (criminal, data protection, trade secrets), and treat every
+downloaded file as malicious and confidential. Not legal advice; see README.
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 import logging
@@ -49,11 +57,11 @@ except ImportError:  # pragma: no cover
 
 try:
     import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import filedialog, messagebox, simpledialog, ttk
 except ImportError:  # some minimal Linux Pythons ship without Tk; the menu is then skipped
     tk = None
 
-__version__ = "1.3"
+__version__ = "1.4"
 
 # Names of the files written in each folder. The "__" prefix keeps them apart
 # from screenshots already there and from directory names on the remote site.
@@ -71,6 +79,17 @@ INDEX_HEADER = ["timestamp_utc", "url", "relative_path", "http_status", "local_f
                 "screenshot", "screenshot_sha256", "html", "html_sha256", "metadata",
                 "subfolder_count", "file_count"]
 FILE_LIST_HEADER = ["timestamp_utc", "remote_folder", "local_folder", "file_name", "url", "link_text"]
+
+# Selective download (--download). Files are only saved, never opened.
+DOWNLOAD_DIR = "__downloads"                 # default download root, inside the output folder
+DOWNLOAD_STATE = "_download_state.json"      # also marks a folder as a download root: never read as capture
+DOWNLOAD_MANIFEST = "_download_manifest.csv"
+SELECTIONS_DIR = "_selections"               # saved groups of files
+MANIFEST_HEADER = ["timestamp_utc", "file_rel", "url_used", "layout", "local_path", "size", "sha256",
+                   "content_type", "http_status", "result", "note"]
+LAYOUTS = ("tree", "flat")
+# Extensions for which an HTML answer is the file itself rather than an error page.
+HTML_EXTS = {".htm", ".html", ".xhtml", ".shtml", ".php", ".asp", ".aspx", ".jsp"}
 
 # The server refused access. Logged once, never retried.
 DENIED = {401, 402, 403, 407, 451}
@@ -108,14 +127,113 @@ def safe_name(segment: str) -> str:
     return name
 
 
+def safe_file_name(name: str) -> str:
+    """safe_name() for a file: keeps the extension even when a long name has to be shortened."""
+    stem, ext = os.path.splitext(name)
+    if not stem or len(ext) > 16:
+        return safe_name(name)
+    ext = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", ext).rstrip(" .")
+    return safe_name(stem) + ext
+
+
+def name_candidates(name: str, stamp: str):
+    """`name`, then the same name with a timestamp suffix, then numbered variants of that."""
+    stem, ext = os.path.splitext(name)
+    yield name
+    yield f"{stem}_{stamp}{ext}"
+    for i in range(2, 100):
+        yield f"{stem}_{stamp}_{i}{ext}"
+
+
+def free_name(folder: Path, name: str, stamp: str) -> str:
+    """First name from name_candidates() that is not taken in `folder`."""
+    for candidate in name_candidates(name, stamp):
+        if not os.path.lexists(long_path(folder / candidate)):
+            return candidate
+    raise RuntimeError(f"No free file name for {name} in {folder}")
+
+
+def append_csv(path: str, header: list[str], rows: list[list]) -> None:
+    """Append rows to a semicolon-separated CSV, writing the header if the file is new."""
+    is_new = not os.path.exists(path)
+    if not rows and not is_new:
+        return
+    with open(path, "a", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.writer(handle, delimiter=";")
+        if is_new:
+            writer.writerow(header)
+        writer.writerows(rows)
+
+
+def write_json_atomic(path: Path, data: dict) -> None:
+    """Write JSON to a temp file and swap it in, so a crash never leaves half a file."""
+    tmp = long_path(str(path) + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=1)
+        handle.flush()
+        os.fsync(handle.fileno())
+    replace_with_retry(tmp, long_path(path))
+
+
+def file_sha256(path: str) -> tuple[int, str]:
+    """Size and hex SHA-256 of a file, read in chunks."""
+    digest, size = hashlib.sha256(), 0
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return size, digest.hexdigest()
+
+
+def mark_of_the_web(path: str) -> None:
+    """On Windows, tag a downloaded file as coming from the internet, so opening it shows a warning."""
+    if os.name != "nt":
+        return
+    try:
+        with open(path + ":Zone.Identifier", "wb") as handle:
+            handle.write(b"[ZoneTransfer]\r\nZoneId=3\r\n")
+    except OSError as exc:   # not NTFS, or the stream is refused
+        log.debug("  Could not write Zone.Identifier on %s: %s", path, exc)
+
+
+def iter_page_records(dest: Path):
+    """Yield (local folder, file name, record) for every __page*.json saved under `dest`.
+
+    Download roots (folders holding a download state or manifest) are skipped:
+    they hold files from the site, and one of those could be named __page.json.
+    """
+    stem, ext = os.path.splitext(META_NAME)
+    pattern = re.compile(re.escape(stem) + r"(_\d{8}T\d{6}Z(_\d+)?)?" + re.escape(ext) + "$")
+    base = long_path(dest)
+    if not os.path.isdir(base):
+        return
+    for root, dirs, files in os.walk(base):
+        if DOWNLOAD_STATE in files or DOWNLOAD_MANIFEST in files:
+            dirs[:] = []
+            continue
+        dirs.sort()
+        local = os.path.relpath(root, base).replace(os.sep, "/")
+        local = "" if local == "." else local
+        for name in sorted(files):
+            if not pattern.match(name):
+                continue
+            try:
+                with open(os.path.join(root, name), "r", encoding="utf-8") as handle:
+                    meta = json.load(handle)
+                if not isinstance(meta, dict) or not isinstance(meta.get("files_listed_not_downloaded"), list):
+                    raise ValueError("not a page record")
+            except (OSError, ValueError) as exc:
+                log.warning("Skipped %s/%s (%s)", local or ".", name, exc)
+                continue
+            yield local, name, meta
+
+
 def write_new(folder: Path, name: str, data: bytes, stamp: str) -> str:
     """Write `data` to `folder/name` without ever replacing an existing file.
 
     If the name is taken, the new copy gets a timestamp suffix. Returns the name used.
     """
-    stem, ext = os.path.splitext(name)
-    candidates = [name, f"{stem}_{stamp}{ext}"] + [f"{stem}_{stamp}_{i}{ext}" for i in range(2, 100)]
-    for candidate in candidates:
+    for candidate in name_candidates(name, stamp):
         try:
             with open(long_path(folder / candidate), "xb") as handle:
                 handle.write(data)
@@ -269,7 +387,7 @@ class State:  # pylint: disable=too-many-instance-attributes
 
     def save(self) -> None:
         """Write the state to a temp file and swap it in, so a crash never leaves half a file."""
-        data = {
+        write_json_atomic(self.path, {
             "script_version": __version__,
             "updated_utc": utc_now().isoformat(),
             **self.origin,
@@ -278,13 +396,7 @@ class State:  # pylint: disable=too-many-instance-attributes
             "failed": self.failed,
             "folders": self.folders,
             "queue": list(self.queue),
-        }
-        tmp = long_path(str(self.path) + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, ensure_ascii=False, indent=1)
-            handle.flush()
-            os.fsync(handle.fileno())
-        replace_with_retry(tmp, long_path(self.path))
+        })
         log.debug("  State saved: %d captured, %d queued", len(self.captured), len(self.queue))
 
 
@@ -308,13 +420,14 @@ class Outcome:
     """What happened to one page.
 
     kind is one of: captured, denied, http_error, not_html, out_of_scope,
-    download_blocked, duplicate, failed.
+    download_blocked, duplicate, failed; in download mode also ok and suspect.
     """
     kind: str
     reason: str = ""
     rel: str | None = None
     subdirs: list | None = None
     local_dir: list | None = None
+    info: dict | None = None
 
 
 @dataclass
@@ -342,16 +455,24 @@ class Config:  # pylint: disable=too-many-instance-attributes  # one field per C
 # --------------------------------------------------------------------------- #
 # Browser
 # --------------------------------------------------------------------------- #
-class BrowserSession:
-    """Chromium routed through the Tor SOCKS proxy. Can be restarted after a crash."""
+class BrowserSession:  # pylint: disable=too-many-instance-attributes
+    """Chromium routed through the Tor SOCKS proxy. Can be restarted after a crash.
 
-    def __init__(self, playwright, cfg: Config):
+    With downloads=True (download mode) the browser accepts downloads, runs no
+    JavaScript and loads nothing but the top-level document, so a file shown
+    in the tab instead of downloaded cannot run code or pull in other content.
+    """
+
+    def __init__(self, playwright, cfg: Config, downloads: bool = False):
         self.playwright = playwright
         self.cfg = cfg
+        self.downloads = downloads
         self.browser = None
         self.context = None
         self.page = None
         self.storage = None   # cookies and local storage, carried over a restart
+        self.seen_downloads: list = []
+        self.nav_responses: list = []
 
     def start(self) -> None:
         """Launch Chromium and open one tab."""
@@ -366,9 +487,9 @@ class BrowserSession:
             ]
         self.browser = self.playwright.chromium.launch(**options)
         context_options = {
-            "accept_downloads": False,      # never save the leaked files
+            "accept_downloads": self.downloads,     # capture mode: never save the leaked files
             "viewport": {"width": 1600, "height": 1000},
-            "java_script_enabled": not self.cfg.no_js,
+            "java_script_enabled": not (self.cfg.no_js or self.downloads),
             "ignore_https_errors": True,    # some .onion sites use self-signed certificates
         }
         if self.storage:
@@ -376,8 +497,53 @@ class BrowserSession:
         self.context = self.browser.new_context(**context_options)
         self.context.set_default_timeout(self.cfg.timeout * 1000)
         self.page = self.context.new_page()
-        log.info("Browser started: Chromium %s%s", self.browser.version,
-                 f" via {self.cfg.proxy}" if self.cfg.proxy else " (NO proxy)")
+        if self.downloads:
+            self.seen_downloads.clear()
+            self.page.on("download", self._on_download)
+            self.page.on("response", self._on_response)
+            self.context.route("**/*", self._only_top_document)
+        log.info("Browser started: Chromium %s%s%s", self.browser.version,
+                 f" via {self.cfg.proxy}" if self.cfg.proxy else " (NO proxy)",
+                 " | download mode, JavaScript off" if self.downloads else "")
+
+    @staticmethod
+    def _only_top_document(route) -> None:
+        """Download mode: let through the top-level navigation only; images, scripts, frames are dropped."""
+        request = route.request
+        try:
+            top = request.is_navigation_request() and request.frame.parent_frame is None
+        except PWError:
+            top = False
+        if top:
+            route.continue_()
+        else:
+            route.abort()
+
+    def _on_download(self, download) -> None:
+        """Download mode: remember downloads started by the tab."""
+        self.seen_downloads.append(download)
+
+    def _on_response(self, response) -> None:
+        """Download mode: remember top-level navigation responses, for status and content type."""
+        try:
+            if response.request.is_navigation_request():
+                self.nav_responses.append(response)
+        except PWError:
+            pass
+
+    def take_download(self, wait: float):
+        """The download started by the last navigation, waiting up to `wait` seconds; None if there is none."""
+        if self.seen_downloads:
+            download = self.seen_downloads[-1]
+        elif wait <= 0:
+            return None
+        else:
+            try:
+                download = self.page.wait_for_event("download", timeout=wait * 1000)
+            except PWTimeout:
+                return None
+        self.seen_downloads.clear()
+        return download
 
     def close(self) -> None:
         """Close the browser, ignoring errors from one that already died."""
@@ -630,25 +796,13 @@ class Archiver:
         }
         meta_name = write_new(folder, META_NAME,
                               json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"), stamp)
-        self._append_csv(INDEX_FILE, INDEX_HEADER, [[
+        append_csv(long_path(self.cfg.dest / INDEX_FILE), INDEX_HEADER, [[
             now.isoformat(), snap["url"], rel, snap["status"], "/".join(local),
             names["png"], hashes["png"], names["html"], hashes["html"], meta_name,
             len(snap["subdirs"]), len(snap["files"])]])
-        self._append_csv(FILE_LIST, FILE_LIST_HEADER, [
+        append_csv(long_path(self.cfg.dest / FILE_LIST), FILE_LIST_HEADER, [
             [now.isoformat(), "/" + rel, "/".join(local), item["name"], item["url"], item["link_text"]]
             for item in snap["files"]])
-
-    def _append_csv(self, name: str, header: list[str], rows: list[list]) -> None:
-        """Append rows to a CSV in the output folder, writing the header if the file is new."""
-        path = long_path(self.cfg.dest / name)
-        is_new = not os.path.exists(path)
-        if not rows and not is_new:
-            return
-        with open(path, "a", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.writer(handle, delimiter=";")
-            if is_new:
-                writer.writerow(header)
-            writer.writerows(rows)
 
     def backfill_file_list(self) -> None:
         """Build the file list from the __page.json records already on disk, if it does not exist yet.
@@ -659,27 +813,13 @@ class Archiver:
         so an interrupted rebuild is simply done again on the next run.
         """
         target = long_path(self.cfg.dest / FILE_LIST)
-        base = long_path(self.cfg.dest)
-        if os.path.exists(target) or not os.path.isdir(base):
+        if os.path.exists(target):
             return
-        stem, ext = os.path.splitext(META_NAME)
-        pattern = re.compile(re.escape(stem) + r"(_\d{8}T\d{6}Z(_\d+)?)?" + re.escape(ext) + "$")
         rows, records = [], 0
-        for root, _dirs, files in os.walk(base):
-            local = os.path.relpath(root, base).replace(os.sep, "/")
-            local = "" if local == "." else local
-            for name in files:
-                if not pattern.match(name):
-                    continue
-                try:
-                    with open(os.path.join(root, name), "r", encoding="utf-8") as handle:
-                        meta = json.load(handle)
-                    listed = meta["files_listed_not_downloaded"]
-                except (OSError, ValueError, KeyError, TypeError) as exc:
-                    log.warning("File list rebuild: skipped %s/%s (%s)", local or ".", name, exc)
-                    continue
-                records += 1
-                for item in listed:
+        for local, _name, meta in iter_page_records(self.cfg.dest):
+            records += 1
+            for item in meta["files_listed_not_downloaded"]:
+                if isinstance(item, dict):
                     rows.append([meta.get("captured_utc", ""), "/" + meta.get("relative_path", ""), local,
                                  item.get("name", ""), item.get("url", ""), item.get("link_text", "")])
         if not records:
@@ -694,13 +834,17 @@ class Archiver:
         log.info("Rebuilt %s from %d earlier page records: %d files.", FILE_LIST, records, len(rows))
 
     def capture_with_retries(self, rel: str) -> Outcome:
-        """Call capture() up to --attempts times, with growing pauses and a browser restart if it died."""
+        """Capture one page, with retries."""
+        return self.with_retries(lambda: self.capture(rel))
+
+    def with_retries(self, action) -> Outcome:
+        """Call action() up to --attempts times, with growing pauses and a browser restart if it died."""
         last_error = ""
         for attempt in range(1, self.cfg.attempts + 1):
             try:
                 if not self.session.healthy():
                     self.session.restart()
-                return self.capture(rel)
+                return action()
             except Retryable as exc:
                 last_error = str(exc)
                 if exc.wait is not None:
@@ -842,10 +986,12 @@ class Archiver:
         if not state.queue and not state.failed:
             log.info("Capture complete.")
 
-    def write_session_record(self, tor_info: dict | None) -> None:
+    def write_session_record(self, tor_info: dict | None, folder: Path | None = None,
+                             extra: dict | None = None) -> None:
         """Save a small JSON describing this run: when, from where, through which exit."""
         now = utc_now()
         record = {
+            "mode": "capture",
             "started_utc": now.isoformat(),
             "start_url": self.scope.start_url,
             "scope": f"{self.scope.scheme}://{self.scope.netloc}{self.scope.prefix}",
@@ -855,9 +1001,728 @@ class Archiver:
             "script": f"ransomware_leak_site_snapshot {__version__}",
             "operator_host": socket.gethostname(),
             "operator_user": os.environ.get("USERNAME") or os.environ.get("USER"),
+            **(extra or {}),
         }
-        write_new(self.cfg.dest, f"_session_{now.strftime('%Y%m%dT%H%M%SZ')}.json",
+        write_new(folder or self.cfg.dest, f"_session_{now.strftime('%Y%m%dT%H%M%SZ')}.json",
                   json.dumps(record, ensure_ascii=False, indent=2).encode("utf-8"), now.strftime("%f"))
+
+
+# --------------------------------------------------------------------------- #
+# Selective download: inventory of what the capture saw
+# --------------------------------------------------------------------------- #
+def folder_ancestors(folder: str) -> list[str]:
+    """"" plus every folder from the top down to `folder` itself, e.g. ["", "a/", "a/b/"]."""
+    segments = [s for s in folder.split("/") if s]
+    return [""] + ["/".join(segments[:i]) + "/" for i in range(1, len(segments) + 1)]
+
+
+def record_prefix(meta: dict) -> str | None:
+    """Start path of the capture that wrote a page record, worked out from the record itself."""
+    if not meta.get("url"):
+        return None
+    page_url = normalize(str(meta["url"]))
+    folder = str(meta.get("relative_path") or "")
+    if not folder:
+        return Scope(page_url).prefix
+    path = urlsplit(page_url).path or "/"
+    return path[:-len(folder)] if path.endswith(folder) else None
+
+
+def file_rel_of(url: str, prefix: str) -> str | None:
+    """Path of a listed file below the start path, independent of the host; None if it is not usable."""
+    path = urlsplit(normalize(url)).path
+    if not path.startswith(prefix):
+        return None
+    rel = path[len(prefix):]
+    if not rel or rel.endswith("/") or any(unquote(s) in ("", ".", "..") for s in rel.split("/")):
+        return None
+    return rel
+
+
+@dataclass
+class RemoteFile:  # pylint: disable=too-many-instance-attributes
+    """One file seen in a directory listing during the capture."""
+    rel: str            # path below the start path, percent-encoded as in the URL
+    name: str           # decoded file name
+    ext: str            # lowercase extension with the dot, or ""
+    folder: str         # remote folder below the start path: "" or "a/b/"
+    local_dir: str      # capture folder for that remote folder, "/"-separated
+    captured_utc: str
+    link_text: str
+
+
+class Inventory:
+    """Every folder and file the capture recorded, read from the __page.json files. Works offline."""
+
+    def __init__(self):
+        self.files: dict[str, RemoteFile] = {}
+        self.folders: dict[str, str] = {}      # remote folder -> local folder
+        self.prefix: str | None = None         # start path of the most recent capture
+        self.base_url: str | None = None       # start URL of the most recent capture
+        self.records = 0
+
+    @classmethod
+    def load(cls, dest: Path) -> "Inventory":  # pylint: disable=too-many-locals
+        """Read every page record under `dest`. Where a file was listed more than once, the latest wins."""
+        inv = cls()
+        latest = ""
+        for local, name, meta in iter_page_records(dest):
+            prefix = record_prefix(meta)
+            if prefix is None:
+                log.warning("Skipped %s/%s (start path not recognised)", local or ".", name)
+                continue
+            inv.records += 1
+            when = str(meta.get("captured_utc") or "")
+            folder = str(meta.get("relative_path") or "")
+            inv.folders.setdefault(folder, local)
+            if when >= latest:
+                latest = when
+                inv.prefix = prefix
+                parts = urlsplit(normalize(str(meta["url"])))
+                inv.base_url = urlunsplit((parts.scheme, parts.netloc, prefix, "", ""))
+            for item in meta["files_listed_not_downloaded"]:
+                if not isinstance(item, dict) or not item.get("url"):
+                    continue
+                rel = file_rel_of(str(item["url"]), prefix)
+                if rel is None:
+                    log.debug("Not downloadable (outside the start path): %s", item.get("url"))
+                    continue
+                old = inv.files.get(rel)
+                if old and old.captured_utc > when:
+                    continue
+                name_ = unquote(rel.rsplit("/", 1)[-1])
+                ext = os.path.splitext(name_)[1].lower()
+                inv.files[rel] = RemoteFile(
+                    rel=rel, name=name_, ext=ext if 1 < len(ext) <= 12 else "",
+                    folder=rel.rsplit("/", 1)[0] + "/" if "/" in rel else "",
+                    local_dir="", captured_utc=when, link_text=str(item.get("link_text") or ""))
+        for item in inv.files.values():
+            item.local_dir = inv.local_folder(item.folder)
+        return inv
+
+    def local_folder(self, folder: str) -> str:
+        """Capture folder for a remote folder; derived from its nearest captured parent if it was never captured."""
+        if folder in self.folders:
+            return self.folders[folder]
+        segments = [s for s in folder.split("/") if s]
+        if not segments:
+            return ""
+        parent = self.local_folder("/".join(segments[:-1]) + "/" if len(segments) > 1 else "")
+        name = safe_name(unquote(segments[-1]))
+        return f"{parent}/{name}" if parent else name
+
+    def all_folders(self) -> set[str]:
+        """Every remote folder: captured ones plus every parent of a listed file."""
+        found = set(self.folders) | {""}
+        for item in self.files.values():
+            found.update(folder_ancestors(item.folder))
+        return found
+
+
+def load_group(path: Path) -> list[str]:
+    """File paths from a saved group: JSON with a "files" list, or one path per line."""
+    with open(long_path(path), "r", encoding="utf-8-sig") as handle:
+        text = handle.read()
+    if path.suffix.lower() == ".json":
+        data = json.loads(text)
+        files = data.get("files", []) if isinstance(data, dict) else data
+        return [str(f) for f in files]
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def save_group(dest: Path, name: str, rels: list[str]) -> Path:
+    """Write a group of file paths to _selections/<name>.json in the output folder."""
+    folder = dest / SELECTIONS_DIR
+    os.makedirs(long_path(folder), exist_ok=True)
+    path = folder / (safe_name(name) + ".json")
+    write_json_atomic(path, {"name": name, "created_utc": utc_now().isoformat(),
+                             "count": len(rels), "files": sorted(rels)})
+    return path
+
+
+# --------------------------------------------------------------------------- #
+# Selective download: state and engine
+# --------------------------------------------------------------------------- #
+@dataclass
+class DownloadRequest:
+    """What to download, from where, and how to lay it out."""
+    url: str                 # the site's start URL as it is now (the "master" link)
+    layout: str              # "tree" or "flat"
+    root: Path               # download root
+    rels: list[str]          # files, as paths below the start path
+    redownload: bool = False
+
+
+class DownloadState:
+    """What has been downloaded into one download root, and what is still pending."""
+
+    def __init__(self, root: Path):
+        self.path = root / DOWNLOAD_STATE
+        self.done: dict[str, dict[str, dict]] = {layout: {} for layout in LAYOUTS}
+        self.claims: dict[str, str] = {}       # local path (lowercase) -> file that owns it
+        self.pending: dict = {"layout": None, "files": []}
+
+    @classmethod
+    def load(cls, root: Path) -> "DownloadState":
+        """Read the state of a download root, or start empty."""
+        state = cls(root)
+        if os.path.exists(long_path(state.path)):
+            with open(long_path(state.path), "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            for layout in LAYOUTS:
+                state.done[layout] = data.get("done", {}).get(layout, {})
+            state.claims = data.get("claims", {})
+            state.pending = data.get("pending", state.pending)
+        return state
+
+    def done_any(self) -> set[str]:
+        """Files downloaded in any layout."""
+        return set().union(*(set(d) for d in self.done.values()))
+
+    def save(self) -> None:
+        """Write the state atomically."""
+        write_json_atomic(self.path, {"script_version": __version__, "updated_utc": utc_now().isoformat(),
+                                      "done": self.done, "claims": self.claims, "pending": self.pending})
+
+
+class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
+    """Downloads chosen files over Tor. Files are only written to disk: never opened, run or extracted."""
+
+    def __init__(self, cfg: Config, inventory: Inventory, request: DownloadRequest):
+        # pylint: disable=super-init-not-called  # the capture state is not used here
+        self.cfg = cfg
+        self.scope = Scope(cfg.url)
+        self.session: BrowserSession | None = None
+        self.counts: dict[str, int] = {}
+        self.inventory = inventory
+        self.request = request
+        self.root = request.root
+        self.dstate = DownloadState.load(self.root)
+        self.stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
+
+    def run(self) -> int:
+        """Download every requested file that is not done yet. Returns the process exit code."""
+        req = self.request
+        os.makedirs(long_path(self.root), exist_ok=True)
+        missing = [rel for rel in req.rels if rel not in self.inventory.files]
+        if missing:
+            log.warning("%d selected files are not in the capture and are ignored, e.g. %s",
+                        len(missing), missing[0])
+        wanted = [rel for rel in dict.fromkeys(req.rels) if rel in self.inventory.files]
+        todo = [rel for rel in wanted if req.redownload or rel not in self.dstate.done[req.layout]]
+        if len(todo) < len(wanted):
+            log.info("%d files were already downloaded in '%s' layout and are skipped.",
+                     len(wanted) - len(todo), req.layout)
+        self.dstate.pending = {"layout": req.layout, "files": todo}
+        self.dstate.save()
+        if not todo:
+            log.info("Nothing to download.")
+            return 0
+        log.info("Download: %d files, layout '%s', into %s, from %s", len(todo), req.layout,
+                 self.root, self.scope.start_url)
+        code = 0
+        with sync_playwright() as playwright:
+            self.session = BrowserSession(playwright, self.cfg, downloads=not self.cfg.pause_first)
+            try:
+                self.session.start()
+                tor_info = self.check_tor() if (self.cfg.proxy and self.cfg.check_tor) else None
+                self.write_session_record(tor_info, folder=self.root, extra={
+                    "mode": "download", "layout": req.layout, "files_requested": len(todo)})
+                if self.cfg.pause_first:
+                    self.session.page.goto(self.scope.start_url, wait_until="domcontentloaded")
+                    input("\nStart page is open. Once the site lets you in, press ENTER to start "
+                          "downloading (JavaScript will then be switched off)... ")
+                    self.session.remember_storage()
+                    self.session.downloads = True
+                    self.session.restart()
+                self.download_all(todo)
+            except KeyboardInterrupt:
+                log.warning("Stopped by user. Progress saved; run the download again to resume.")
+                code = 130
+            except TorUnavailable as exc:
+                log.error("%s. Progress saved; run the download again once Tor is up.", exc)
+                code = 2
+            finally:
+                try:
+                    self.dstate.save()
+                except OSError as exc:
+                    log.error("Could not save download state: %s", exc)
+                self.session.close()
+        log.info("This run: %s", ", ".join(f"{k}={v}" for k, v in sorted(self.counts.items()))
+                 or "no files processed")
+        left = len(self.dstate.pending["files"])
+        log.info("Manifest: %s%s", self.root / DOWNLOAD_MANIFEST,
+                 f" | {left} files not downloaded yet (select them again to retry)" if left else "")
+        return code
+
+    def download_all(self, todo: list[str]) -> None:
+        """Work through the list, saving state after every file."""
+        not_done: list[str] = []
+        for i, rel in enumerate(todo, 1):
+            item = self.inventory.files[rel]
+            url = self.scope.absolute(rel)
+            log.info("[%d/%d] %s", i, len(todo), url)
+            self.wait_for_tor()
+            outcome = self.with_retries(lambda item=item, url=url: self.download_one(item, url))
+            self.counts[outcome.kind] = self.counts.get(outcome.kind, 0) + 1
+            self._record_download(item, url, outcome)
+            if outcome.kind != "ok":
+                not_done.append(rel)
+            self.dstate.pending["files"] = not_done + todo[i:]
+            self.dstate.save()
+            time.sleep(self.cfg.delay)
+
+    def download_one(self, item: RemoteFile, url: str) -> Outcome:
+        """Fetch one file and write it to disk. Raises Retryable or a Playwright error for another try."""
+        session = self.session
+        session.seen_downloads.clear()
+        session.nav_responses.clear()
+        resp = None
+        try:
+            resp = session.page.goto(url, wait_until="load", timeout=self.cfg.timeout * 1000)
+        except PWError as exc:
+            if "Download is starting" not in str(exc) and "net::ERR_ABORTED" not in str(exc):
+                raise
+        download = session.take_download(wait=0 if resp is not None else 30)
+        nav = session.nav_responses[-1] if session.nav_responses else resp
+        info = {"http_status": nav.status if nav else "",
+                "content_type": nav.headers.get("content-type", "") if nav else ""}
+        if download is not None:
+            info["url_used"] = download.url
+            failure = download.failure()          # waits until the transfer has ended
+            if failure:
+                raise Retryable(f"download failed: {failure}")
+            info.update(self._store(item, download.save_as))
+            return Outcome("ok", info=info)
+        if resp is None:
+            raise Retryable("navigation aborted and no download started")
+        info["url_used"] = session.page.url
+        status = resp.status
+        if status in DENIED:
+            return Outcome("denied", f"HTTP {status}: access refused by the server, not retried", info=info)
+        if status in RETRY:
+            retry_after = resp.headers.get("retry-after", "")
+            raise Retryable(f"HTTP {status}", float(retry_after) if retry_after.isdigit() else None)
+        if status >= 400:
+            return Outcome("http_error", f"HTTP {status}", info=info)
+        if "html" in info["content_type"].lower() and item.ext not in HTML_EXTS:
+            return Outcome("suspect", "the server answered with an HTML page instead of the file; not saved",
+                           info=info)
+        body = resp.body()   # shown in the tab rather than downloaded (text, images, ...)
+
+        def write_body(path: str) -> None:
+            with open(path, "xb") as handle:
+                handle.write(body)
+        info.update(self._store(item, write_body))
+        return Outcome("ok", info=info)
+
+    def _store(self, item: RemoteFile, writer) -> dict:
+        """Have `writer` fill a .part file, then give it its final name. Never replaces an existing file."""
+        layout = self.request.layout
+        local = item.local_dir if layout == "tree" else ""
+        folder = self.root.joinpath(layout, *[s for s in local.split("/") if s])
+        os.makedirs(long_path(folder), exist_ok=True)
+        name = self._claim(f"{layout}/{local}".rstrip("/"), safe_file_name(item.name), item.rel)
+        part = long_path(folder / free_name(folder, name + ".part", self.stamp))
+        try:
+            writer(part)
+            name = free_name(folder, name, self.stamp)
+            os.rename(part, long_path(folder / name))
+        except BaseException:
+            if os.path.exists(part):
+                os.remove(part)
+            raise
+        final = long_path(folder / name)
+        mark_of_the_web(final)
+        size, digest = file_sha256(final)
+        return {"local_path": "/".join(filter(None, [layout, local, name])), "size": size, "sha256": digest}
+
+    def _claim(self, folder_key: str, name: str, rel: str) -> str:
+        """Reserve a local name for a remote file. Two remote files that would share it: the second gets ~hash."""
+        key = f"{folder_key}/{name}".lower()
+        owner = self.dstate.claims.get(key)
+        if owner is not None and owner != rel:
+            stem, ext = os.path.splitext(name)
+            name = f"{stem}~{hashlib.sha1(rel.encode('utf-8')).hexdigest()[:8]}{ext}"
+            key = f"{folder_key}/{name}".lower()
+        self.dstate.claims[key] = rel
+        return name
+
+    def _record_download(self, item: RemoteFile, url: str, outcome: Outcome) -> None:
+        """Add the outcome to the manifest and, if the file was saved, to the state."""
+        info = outcome.info or {}
+        now = utc_now().isoformat()
+        layout = self.request.layout
+        append_csv(long_path(self.root / DOWNLOAD_MANIFEST), MANIFEST_HEADER, [[
+            now, item.rel, info.get("url_used", url), layout, info.get("local_path", ""), info.get("size", ""),
+            info.get("sha256", ""), info.get("content_type", ""), info.get("http_status", ""),
+            outcome.kind, outcome.reason]])
+        if outcome.kind == "ok":
+            self.dstate.done[layout][item.rel] = {"local_path": info["local_path"], "size": info["size"],
+                                                  "sha256": info["sha256"], "timestamp_utc": now}
+            log.info("  OK: %s bytes, sha256 %s -> %s", info["size"], info["sha256"][:16], info["local_path"])
+        else:
+            log.warning("  %s: %s", outcome.kind.upper(), outcome.reason)
+
+
+# --------------------------------------------------------------------------- #
+# Selective download: selection window
+# --------------------------------------------------------------------------- #
+def checkbox_image(state: int):
+    """13x13 checkbox drawn pixel by pixel: 0 empty, 1 ticked, 2 partly ticked."""
+    size, border, fill, mark = 13, "#555555", "#1f6fd1", "#ffffff"
+    img = tk.PhotoImage(width=size, height=size)
+    img.put("#ffffff", to=(0, 0, size, size))
+    img.put(border, to=(0, 0, size, 1))
+    img.put(border, to=(0, size - 1, size, size))
+    img.put(border, to=(0, 0, 1, size))
+    img.put(border, to=(size - 1, 0, size, size))
+    if state == 1:
+        img.put(fill, to=(1, 1, size - 1, size - 1))
+        for x, y in [(3, 6), (4, 7), (5, 8), (6, 7), (7, 6), (8, 5), (9, 4),
+                     (3, 7), (4, 8), (5, 9), (6, 8), (7, 7), (8, 6), (9, 5)]:
+            img.put(mark, to=(x, y, x + 1, y + 1))
+    elif state == 2:
+        img.put(fill, to=(3, 3, size - 3, size - 3))
+    return img
+
+
+class SelectionWindow:  # pylint: disable=too-many-instance-attributes
+    """Folder tree with checkboxes, filters by type and name, saved groups, and the download dialog."""
+
+    def __init__(self, inventory: Inventory, dest: Path, default_url: str, root_dir: Path,  # pylint: disable=too-many-arguments,too-many-positional-arguments
+                 layout: str, redownload: bool, preselect: list[str]):
+        self.inv = inventory
+        self.dest = dest
+        self.default_url = default_url or ""
+        self.root_dir = root_dir
+        self.layout = layout
+        self.redownload = redownload
+        self.done = DownloadState.load(root_dir).done_any()
+        self.selected = {rel for rel in preselect if rel in inventory.files}
+        self.result: DownloadRequest | None = None
+        # folder structure
+        self.subfolders: dict[str, list[str]] = {f: [] for f in inventory.all_folders()}
+        for folder in self.subfolders:
+            if folder:
+                self.subfolders[folder_ancestors(folder)[-2]].append(folder)
+        self.files_in: dict[str, list[str]] = {f: [] for f in self.subfolders}
+        self.total: dict[str, int] = dict.fromkeys(self.subfolders, 0)
+        self.chosen: dict[str, int] = dict.fromkeys(self.subfolders, 0)
+        for rel, item in inventory.files.items():
+            self.files_in[item.folder].append(rel)
+            for anc in folder_ancestors(item.folder):
+                self.total[anc] += 1
+                if rel in self.selected:
+                    self.chosen[anc] += 1
+        for lst in self.subfolders.values():
+            lst.sort(key=str.lower)
+        for lst in self.files_in.values():
+            lst.sort(key=lambda r: inventory.files[r].name.lower())
+        self.key_of: dict[str, tuple[str, str]] = {}   # tree item id -> ("d", folder) or ("f", file)
+        self._ids = 0
+        # widgets, created in run()
+        self.win = self.tree = self.ext_box = self.status = self.name_var = self.branch_var = None
+        self.images: dict = {}
+        self.ext_order: list[str] = []
+
+    # ---- window ----
+    def run(self) -> DownloadRequest | None:
+        """Show the window; returns the confirmed request, or None if it was closed."""
+        self.win = tk.Tk()
+        self.win.title(f"ransomware-leak-site-snapshot {__version__} - choose files to download")
+        self.win.geometry("1100x720")
+        self.images = {state: checkbox_image(state) for state in (0, 1, 2)}
+        self._build_filters()
+        self._build_tree()
+        self._build_footer()
+        self._insert_folder("", "")
+        self.refresh()
+        self.win.mainloop()
+        return self.result
+
+    def _build_filters(self) -> None:
+        """Filter filters: file types, name pattern, select and deselect buttons."""
+        filters = ttk.LabelFrame(self.win, text="Filters", padding=8)
+        filters.pack(fill="x", padx=8, pady=(8, 4))
+        ttk.Label(filters, text="File types (none chosen = all):").grid(row=0, column=0, sticky="nw")
+        counts: dict[str, int] = {}
+        for item in self.inv.files.values():
+            counts[item.ext] = counts.get(item.ext, 0) + 1
+        self.ext_order = sorted(counts, key=lambda e: (-counts[e], e))
+        self.ext_box = tk.Listbox(filters, selectmode="multiple", height=6, width=28, exportselection=False)
+        for ext in self.ext_order:
+            self.ext_box.insert("end", f"{ext or '(no extension)'}   {counts[ext]}")
+        self.ext_box.grid(row=0, column=1, rowspan=4, sticky="nw", padx=(6, 0))
+        scroll = ttk.Scrollbar(filters, orient="vertical", command=self.ext_box.yview)
+        scroll.grid(row=0, column=2, rowspan=4, sticky="ns")
+        self.ext_box.configure(yscrollcommand=scroll.set)
+        ttk.Label(filters, text="Name (wildcards * ?):").grid(row=0, column=3, sticky="w", padx=(16, 4))
+        self.name_var = tk.StringVar(value="*")
+        ttk.Entry(filters, textvariable=self.name_var, width=30).grid(row=0, column=4, sticky="w")
+        self.branch_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(filters, text="Only inside the highlighted folder", variable=self.branch_var).grid(
+            row=1, column=3, columnspan=2, sticky="w", padx=(16, 0))
+        buttons = ttk.Frame(filters)
+        buttons.grid(row=2, column=3, columnspan=2, sticky="w", padx=(16, 0), pady=(6, 0))
+        ttk.Button(buttons, text="Select matching", command=lambda: self.apply_filter(True)).pack(side="left")
+        ttk.Button(buttons, text="Deselect matching", command=lambda: self.apply_filter(False)).pack(
+            side="left", padx=4)
+        ttk.Button(buttons, text="Clear all", command=lambda: self.set_files(list(self.selected), False)).pack(
+            side="left")
+
+    def _build_tree(self) -> None:
+        """Tree of folders and files with a checkbox image on every row."""
+        frame = ttk.Frame(self.win)
+        frame.pack(fill="both", expand=True, padx=8)
+        self.tree = ttk.Treeview(frame, columns=("files", "type", "status"), selectmode="browse")
+        self.tree.heading("#0", text="Name (click the box to tick)")
+        self.tree.heading("files", text="Files")
+        self.tree.heading("type", text="Type")
+        self.tree.heading("status", text="Already downloaded")
+        self.tree.column("#0", width=640)
+        self.tree.column("files", width=90, anchor="e")
+        self.tree.column("type", width=90)
+        self.tree.column("status", width=140)
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewOpen>>", self.on_open)
+        self.tree.bind("<Button-1>", self.on_click)
+        self.tree.bind("<space>", lambda _e: self.toggle(self.tree.focus()) if self.tree.focus() else None)
+
+    def _build_footer(self) -> None:
+        """Selection summary and the group and download buttons."""
+        foot = ttk.Frame(self.win, padding=8)
+        foot.pack(fill="x")
+        self.status = tk.StringVar()
+        ttk.Label(foot, textvariable=self.status).pack(side="left")
+        ttk.Button(foot, text="Download...", command=self.confirm).pack(side="right")
+        ttk.Button(foot, text="Load group...", command=self.load_group).pack(side="right", padx=4)
+        ttk.Button(foot, text="Save group...", command=self.save_group).pack(side="right")
+
+    # ---- tree items, created when a folder is opened ----
+    def _new_id(self, key: tuple[str, str]) -> str:
+        """New tree item id, remembered with the folder or file it shows."""
+        self._ids += 1
+        iid = f"n{self._ids}"
+        self.key_of[iid] = key
+        return iid
+
+    def _insert_folder(self, parent: str, folder: str) -> None:
+        """Add a folder row; its content is added when it is opened."""
+        iid = self._new_id(("d", folder))
+        label = "/" if not folder else unquote(folder.rstrip("/").rsplit("/", 1)[-1]) + "/"
+        self.tree.insert(parent, "end", iid=iid, text=" " + label, image=self.images[self._folder_state(folder)],
+                         values=(self.total[folder], "", ""), open=not folder)
+        if not folder:
+            self._fill(iid, folder)
+        elif self.subfolders[folder] or self.files_in[folder]:
+            self.tree.insert(iid, "end", iid="x" + iid)     # placeholder, so the folder can be opened
+
+    def _fill(self, iid: str, folder: str) -> None:
+        """Add the subfolders and files of a folder under its row."""
+        for sub in self.subfolders[folder]:
+            self._insert_folder(iid, sub)
+        for rel in self.files_in[folder]:
+            item = self.inv.files[rel]
+            fid = self._new_id(("f", rel))
+            self.tree.insert(iid, "end", iid=fid, text=" " + item.name,
+                             image=self.images[1 if rel in self.selected else 0],
+                             values=("", item.ext, "yes" if rel in self.done else ""))
+
+    def on_open(self, _event=None) -> None:
+        """A folder was opened: replace its placeholder with its content."""
+        iid = self.tree.focus()
+        if self.tree.exists("x" + iid):
+            self.tree.delete("x" + iid)
+            self._fill(iid, self.key_of[iid][1])
+
+    def on_click(self, event):
+        """A click on a checkbox toggles it without moving the highlight."""
+        if self.tree.identify_element(event.x, event.y).endswith("image"):
+            iid = self.tree.identify_row(event.y)
+            if iid in self.key_of:
+                self.toggle(iid)
+                return "break"
+        return None
+
+    # ---- selection ----
+    def _folder_state(self, folder: str) -> int:
+        """0 nothing chosen, 1 everything chosen, 2 part of it."""
+        chosen, total = self.chosen[folder], self.total[folder]
+        return 0 if chosen == 0 else 1 if chosen == total else 2
+
+    def files_under(self, folder: str) -> list[str]:
+        """Every file in a folder and its subfolders."""
+        return [rel for rel, item in self.inv.files.items() if item.folder.startswith(folder)]
+
+    def toggle(self, iid: str) -> None:
+        """Tick or untick a row. A partly ticked folder becomes fully ticked."""
+        kind, key = self.key_of[iid]
+        if kind == "f":
+            self.set_files([key], key not in self.selected)
+        else:
+            self.set_files(self.files_under(key), self.chosen[key] < self.total[key])
+
+    def set_files(self, rels: list[str], state: bool) -> None:
+        """Tick or untick files and update the counts of their folders."""
+        for rel in rels:
+            if (rel in self.selected) == state:
+                continue
+            if state:
+                self.selected.add(rel)
+            else:
+                self.selected.discard(rel)
+            for anc in folder_ancestors(self.inv.files[rel].folder):
+                self.chosen[anc] += 1 if state else -1
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Redraw the checkboxes of the rows shown and the summary."""
+        for iid, (kind, key) in self.key_of.items():
+            state = self._folder_state(key) if kind == "d" else int(key in self.selected)
+            self.tree.item(iid, image=self.images[state])
+        by_ext: dict[str, int] = {}
+        for rel in self.selected:
+            ext = self.inv.files[rel].ext or "(none)"
+            by_ext[ext] = by_ext.get(ext, 0) + 1
+        top = ", ".join(f"{e} {n}" for e, n in sorted(by_ext.items(), key=lambda kv: -kv[1])[:6])
+        self.status.set(f"Selected: {len(self.selected)} of {len(self.inv.files)} files"
+                        + (f"   ({top}{', ...' if len(by_ext) > 6 else ''})" if top else ""))
+
+    def apply_filter(self, state: bool) -> None:
+        """Tick or untick every file that matches the type, name and branch filters."""
+        exts = {self.ext_order[i] for i in self.ext_box.curselection()}
+        pattern = (self.name_var.get().strip() or "*").lower()
+        branch = ""
+        if self.branch_var.get():
+            focus = self.tree.focus()
+            if not focus:
+                messagebox.showinfo("Filters", "Highlight a folder in the tree first.", parent=self.win)
+                return
+            kind, key = self.key_of[focus]
+            branch = key if kind == "d" else self.inv.files[key].folder
+        matched = [rel for rel, item in self.inv.files.items()
+                   if (not exts or item.ext in exts) and item.folder.startswith(branch)
+                   and fnmatch.fnmatchcase(item.name.lower(), pattern)]
+        self.set_files(matched, state)
+        self.status.set(self.status.get() + f"   | filter matched {len(matched)}")
+
+    # ---- groups ----
+    def save_group(self) -> None:
+        """Save the current selection as a named group."""
+        if not self.selected:
+            messagebox.showinfo("Save group", "Nothing is selected.", parent=self.win)
+            return
+        name = simpledialog.askstring("Save group", "Name of the group:", parent=self.win)
+        if not name or not name.strip():
+            return
+        path = self.dest / SELECTIONS_DIR / (safe_name(name.strip()) + ".json")
+        if os.path.exists(long_path(path)) and not messagebox.askyesno(
+                "Save group", f"A group called '{name.strip()}' exists. Replace it?", parent=self.win):
+            return
+        path = save_group(self.dest, name.strip(), sorted(self.selected))
+        messagebox.showinfo("Save group", f"{len(self.selected)} files saved to\n{path}", parent=self.win)
+
+    def load_group(self) -> None:
+        """Load a saved group, replacing or adding to the selection."""
+        folder = self.dest / SELECTIONS_DIR
+        path = filedialog.askopenfilename(parent=self.win, title="Load group",
+                                          initialdir=str(folder) if folder.is_dir() else str(self.dest),
+                                          filetypes=[("Groups", "*.json"), ("Text, one path per line", "*.txt")])
+        if not path:
+            return
+        try:
+            rels = load_group(Path(path))
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("Load group", f"Could not read the group: {exc}", parent=self.win)
+            return
+        known = [rel for rel in rels if rel in self.inv.files]
+        if self.selected:
+            answer = messagebox.askyesnocancel(
+                "Load group", "Replace the current selection?\nYes = replace, No = add to it.", parent=self.win)
+            if answer is None:
+                return
+            if answer:
+                self.set_files(list(self.selected), False)
+        self.set_files(known, True)
+        missing = len(rels) - len(known)
+        messagebox.showinfo("Load group", f"{len(known)} files selected."
+                            + (f"\n{missing} files of the group are not in this capture." if missing else ""),
+                            parent=self.win)
+
+    # ---- confirm and start ----
+    def confirm(self) -> None:
+        """Ask for the start URL, layout and folder, then close the window with the request."""
+        if not self.selected:
+            messagebox.showinfo("Download", "Tick at least one file or folder.", parent=self.win)
+            return
+        dlg = tk.Toplevel(self.win)
+        dlg.title("Download")
+        dlg.transient(self.win)
+        dlg.grab_set()
+        frame = ttk.Frame(dlg, padding=12)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+        already = len(self.selected & self.done)
+        ttk.Label(frame, text=f"{len(self.selected)} files selected"
+                  + (f" ({already} already downloaded before)" if already else "")).grid(
+                      row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(frame, text="Start URL of the site now:").grid(row=1, column=0, sticky="w", pady=(10, 0))
+        url_var = tk.StringVar(value=self.default_url)
+        ttk.Entry(frame, textvariable=url_var, width=70).grid(row=1, column=1, columnspan=2, sticky="we",
+                                                              pady=(10, 0))
+        ttk.Label(frame, text="The address can differ from the one used for the capture: files are found "
+                  "by their path below it.", foreground="gray").grid(row=2, column=1, columnspan=2, sticky="w")
+        layout_var = tk.StringVar(value=self.layout)
+        ttk.Label(frame, text="Layout:").grid(row=3, column=0, sticky="nw", pady=(10, 0))
+        ttk.Radiobutton(frame, text="1) Rebuild the folder tree 1:1 (only the folders that lead to the "
+                        "chosen files)", variable=layout_var, value="tree").grid(
+                            row=3, column=1, columnspan=2, sticky="w", pady=(10, 0))
+        ttk.Radiobutton(frame, text="2) Files only, all in one folder", variable=layout_var,
+                        value="flat").grid(row=4, column=1, columnspan=2, sticky="w")
+        ttk.Label(frame, text="Download folder:").grid(row=5, column=0, sticky="w", pady=(10, 0))
+        root_var = tk.StringVar(value=str(self.root_dir))
+        ttk.Entry(frame, textvariable=root_var, width=70).grid(row=5, column=1, sticky="we", pady=(10, 0))
+        ttk.Button(frame, text="Browse...", command=lambda: root_var.set(
+            filedialog.askdirectory(parent=dlg) or root_var.get())).grid(row=5, column=2, padx=(6, 0),
+                                                                         pady=(10, 0))
+        again_var = tk.BooleanVar(value=self.redownload)
+        ttk.Checkbutton(frame, text="Download again files already downloaded in this layout",
+                        variable=again_var).grid(row=6, column=1, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(frame, text="Files are only saved to disk: never opened, run or extracted. JavaScript is "
+                  "off while downloading.\nEach file gets a SHA-256 in the manifest. Treat everything you "
+                  "download as malicious.", foreground="#a33").grid(row=7, column=0, columnspan=3, sticky="w",
+                                                                   pady=(10, 0))
+
+        def start() -> None:
+            url = url_var.get().strip()
+            parts = urlsplit(url)
+            if parts.scheme not in ("http", "https") or not parts.netloc:
+                messagebox.showerror("Start URL", "Enter a URL starting with http:// or https://", parent=dlg)
+                return
+            if not parts.hostname.endswith(".onion") and not messagebox.askyesno(
+                    "Start URL", f"'{parts.hostname}' is not a .onion address. Use it over Tor anyway?",
+                    parent=dlg):
+                return
+            prefix = Scope(url).prefix
+            if self.inv.prefix and prefix != self.inv.prefix and not messagebox.askyesno(
+                    "Start URL", f"The start path differs from the capture ({self.inv.prefix} -> {prefix}).\n"
+                    "Files will be looked for below the new path. Carry on?", parent=dlg):
+                return
+            if not root_var.get().strip():
+                messagebox.showerror("Download folder", "Choose a download folder.", parent=dlg)
+                return
+            self.result = DownloadRequest(url=url, layout=layout_var.get(), root=Path(root_var.get().strip()),
+                                          rels=sorted(self.selected), redownload=again_var.get())
+            self.win.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=8, column=0, columnspan=3, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="Cancel", command=dlg.destroy).pack(side="right")
+        ttk.Button(buttons, text="Start download", command=start).pack(side="right", padx=6)
 
 
 # --------------------------------------------------------------------------- #
@@ -932,10 +1797,17 @@ def build_parser() -> argparse.ArgumentParser:
     add("--tor-wait-max", type=int, default=900,
         help="seconds to wait for Tor to come back before stopping (default 900)")
     add("-v", "--verbose", action="store_true", help="log HTTP details and every link found")
+    add("--download", action="store_true",
+        help="download mode: choose files from an earlier capture in --dest and download them")
+    add("--selection", help="download mode: saved group of files (.json or .txt), skips the selection window")
+    add("--layout", choices=LAYOUTS,
+        help="download mode: tree = rebuild the folders 1:1, flat = all files in one folder (default tree)")
+    add("--download-dir", help=f"download mode: download folder (default {DOWNLOAD_DIR} inside --dest)")
+    add("--redownload", action="store_true", help="download mode: download again files already downloaded")
     return parser
 
 
-def menu(parser: argparse.ArgumentParser) -> list[str] | None:
+def menu(parser: argparse.ArgumentParser) -> list[str] | None:  # pylint: disable=too-many-statements
     """Window with one field or checkbox per command-line option.
 
     Returns the equivalent argument list, or None if the window was closed.
@@ -984,7 +1856,9 @@ def menu(parser: argparse.ArgumentParser) -> list[str] | None:
                 argv += [flag, value.strip()]
         url = fields["--url"][1].get().strip()
         parts = urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.netloc:
+        if fields["--download"][1].get() and not url:
+            pass    # download mode: the URL is asked in the selection window
+        elif parts.scheme not in ("http", "https") or not parts.netloc:
             messagebox.showerror("Start URL", "Enter a URL starting with http:// or https://")
             return
         if not parts.hostname.endswith(".onion") and not messagebox.askyesno(
@@ -1020,6 +1894,8 @@ def main() -> int:
     dest = Path(ask_dest(args.dest))
     os.makedirs(long_path(dest), exist_ok=True)
     setup_logging(dest, args.verbose)
+    if args.download:
+        return finish(download_main(args, dest), from_menu)
 
     url = ask_url(args.url, confirm_clearnet=not from_menu)
     port = args.tor_port or find_tor_port(args.tor_host)
@@ -1027,10 +1903,15 @@ def main() -> int:
         log.error("No Tor proxy on %s:9150 or :9050. Start Tor Browser, click Connect, then run this again.",
                   args.tor_host)
         return finish(2, from_menu)
-    proxy = f"socks5://{args.tor_host}:{port}"
+    cfg = make_config(args, url, dest, port)
+    log.info("ransomware_leak_site_snapshot %s | output: %s | proxy: %s", __version__, dest, cfg.proxy)
+    return finish(Archiver(cfg).run(), from_menu)
 
-    cfg = Config(
-        url=url, dest=dest, proxy=proxy, tor_host=args.tor_host, tor_port=port,
+
+def make_config(args: argparse.Namespace, url: str, dest: Path, port: int) -> Config:
+    """Run settings from the parsed options."""
+    return Config(
+        url=url, dest=dest, proxy=f"socks5://{args.tor_host}:{port}", tor_host=args.tor_host, tor_port=port,
         timeout=args.timeout, attempts=max(1, args.attempts), delay=args.delay,
         max_depth=args.max_depth, max_pages=args.max_pages,
         headed=args.headed or args.pause_first, pause_first=args.pause_first,
@@ -1038,8 +1919,47 @@ def main() -> int:
         retry_failed=not args.no_retry_failed, check_tor=not args.skip_tor_check,
         tor_wait_max=args.tor_wait_max,
     )
-    log.info("ransomware_leak_site_snapshot %s | output: %s | proxy: %s", __version__, dest, proxy)
-    return finish(Archiver(cfg).run(), from_menu)
+
+
+def download_main(args: argparse.Namespace, dest: Path) -> int:
+    """Download mode: read what the capture saw, let the user choose, download over Tor."""
+    inventory = Inventory.load(dest)
+    if not inventory.files:
+        log.error("No listed files found in %s. Point --dest at the output folder of a capture.", dest)
+        return 1
+    log.info("Capture in %s: %d files in %d folders (%d page records).", dest, len(inventory.files),
+             len(inventory.all_folders()), inventory.records)
+    root = Path(args.download_dir) if args.download_dir else dest / DOWNLOAD_DIR
+    layout = args.layout or "tree"
+    if args.selection:
+        rels = load_group(Path(args.selection))
+        url = ask_url(args.url)
+        prefix = Scope(url).prefix
+        if inventory.prefix and prefix != inventory.prefix:
+            log.warning("Start path differs from the capture (%s -> %s).", inventory.prefix, prefix)
+            if input("Look for the files below the new path? [y/N] ").strip().lower() != "y":
+                return 1
+        request = DownloadRequest(url=url, layout=layout, root=root, rels=rels, redownload=args.redownload)
+    else:
+        if tk is None:
+            log.error("No Tk on this Python, so no selection window: use --selection with a list of files.")
+            return 1
+        pending = DownloadState.load(root).pending.get("files", [])
+        if pending:
+            log.info("%d files left over from the last download are preselected.", len(pending))
+        request = SelectionWindow(inventory, dest, args.url or inventory.base_url, root, layout,
+                                  args.redownload, pending).run()
+        if request is None:
+            log.info("Selection window closed; nothing downloaded.")
+            return 0
+    port = args.tor_port or find_tor_port(args.tor_host)
+    if not port:
+        log.error("No Tor proxy on %s:9150 or :9050. Start Tor Browser, click Connect, then run this again.",
+                  args.tor_host)
+        return 2
+    cfg = make_config(args, request.url, dest, port)
+    log.info("ransomware_leak_site_snapshot %s | download mode | proxy: %s", __version__, cfg.proxy)
+    return Downloader(cfg, inventory, request).run()
 
 
 def finish(code: int, from_menu: bool) -> int:
