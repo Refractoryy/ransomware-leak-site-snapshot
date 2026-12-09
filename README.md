@@ -1,4 +1,35 @@
-# !!!! Disclaimer !!!!
+<div align="center">
+
+# ransomware-leak-site-snapshot
+
+**Document what a ransomware group publishes about your client: every page, timestamped and hashed, over Tor.**
+**Download only the files you choose, later, from whatever address the site has moved to.**
+
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)](#install)
+[![Tor](https://img.shields.io/badge/network-Tor-7D4698?logo=torproject&logoColor=white)](https://www.torproject.org/)
+[![Playwright](https://img.shields.io/badge/engine-Playwright%20Chromium-2EAD33?logo=playwright&logoColor=white)](https://playwright.dev/python/)
+[![Authorised use only](https://img.shields.io/badge/use-authorised%20incident%20response%20only-critical)](#disclaimer)
+
+[Disclaimer](#disclaimer) •
+[Features](#features) •
+[How it works](#how-it-works) •
+[Quick start](#quick-start) •
+[Usage](#usage) •
+[Selective download](#selective-download) •
+[Output](#output) •
+[Options](#options) •
+[Limits](#limits)
+
+</div>
+
+> [!CAUTION]
+> **For authorised, defensive use only.** This tool is for incident responders documenting a leak that concerns an organisation they act for. Capturing a leak site and, above all, downloading its files can have criminal, data protection (GDPR) and other legal consequences. You need written authorisation and a lawful basis, and you are solely responsible for how you use it. Not legal advice. Read the full [disclaimer](#disclaimer) before you run anything.
+
+---
+
+## Disclaimer
 
 This project is provided for informational and defensive purposes only, as is, without any warranty, express or implied. To the extent the law allows, the author accepts no liability for how it is used, or for any damage, loss, claim or legal consequence that follows from its use or misuse. Nothing in this repository is legal advice.
 
@@ -24,31 +55,82 @@ This project is provided for informational and defensive purposes only, as is, w
 
 If you are unsure whether you may use the tool in a given case, ask a lawyer before running it.
 
-# ransomware-leak-site-snapshot
+---
 
-Documents a ransomware leak site on Tor: takes a full-page screenshot and saves the HTML of every directory page under a start URL, and rebuilds the same folder tree locally. The capture never downloads the leaked files. A separate download mode lets you fetch chosen files later, if you are authorised to; see [Selective download](#selective-download).
+## Why
 
-It is meant for incident response work. When a client's data turns up on a ransomware group's leak site, someone has to record what is published, where, and when. Clicking through hundreds of folders in Tor Browser and saving each page by hand is slow. This script does it unattended.
+When a client's data turns up on a ransomware group's leak site, someone has to record what is published, where and when. Leak sites are slow, change address often, and can hold hundreds of folders. Clicking through them in Tor Browser and saving each page by hand takes days and leaves gaps.
 
-## What it does
+This tool walks the whole directory tree unattended and saves every page as evidence. Afterwards, if you are authorised to, it lets you pick specific files to download, even after the site has moved to a new `.onion` address.
 
-- Asks for the start URL when it starts. The address of a leak site changes often, so nothing is hardcoded.
-- Drives headless Chromium (via [Playwright](https://playwright.dev/python/)) through the SOCKS proxy of Tor Browser or of a `tor` service.
-- Follows links to subfolders, recursively, as long as they stay on the same host and under the start path.
-- For each folder, saves a full-page PNG, the HTML as the server sent it, the HTML after rendering, and a JSON record with the URL, UTC and local timestamps, HTTP status and SHA-256 of every saved file.
-- Lists the files it sees in that JSON (name and URL) but never opens them. Downloads are switched off in the browser.
-- Never overwrites a file. If a name is taken, the new copy gets a timestamp suffix.
-- Saves progress after every page. Stop it with Ctrl+C, a crash or a dropped Tor circuit, run it again, and it carries on where it stopped.
-- Leaves 401, 403 and 451 responses alone: they are logged and never retried. On 429 and 503 it waits, honouring `Retry-After`, and tries again.
+## Features
 
-## Requirements
+<table>
+<tr>
+<th width="50%">📸 Capture</th>
+<th width="50%">📥 Selective download</th>
+</tr>
+<tr valign="top">
+<td>
 
-- Python 3.9 or newer
-- [Tor Browser](https://www.torproject.org/download/), running and connected, or a `tor` service listening on 9050
+- Asks for the **start URL** at launch: leak site addresses change often, so nothing is hardcoded
+- Follows subfolders **recursively**, only on the same host and under the start path
+- Full-page **screenshot**, raw **HTML** and rendered **DOM** of every directory page
+- **JSON record** per page: URL, UTC and local time, HTTP status, **SHA-256** of every saved file
+- Rebuilds the site's **folder tree** locally
+- **CSV indexes**: one of every page, one of every file listed
+- **Never downloads** the leaked files: downloads are switched off in the browser
+- **Resumes** after Ctrl+C, a crash or a dropped Tor circuit, even if the address changed
+
+</td>
+<td>
+
+- Works **offline** on a finished capture: no need to crawl again
+- **Selection window**: tick folders and files, filter by **type** and **name**
+- **Saved groups** that keep working when the address changes
+- Two layouts: **rebuild the folder tree** or **all files in one folder**
+- Files are **only saved**: never opened, run or extracted, **JavaScript off**
+- **Manifest** with SHA-256 for every file, **resume** where it stopped
+
+</td>
+</tr>
+</table>
+
+Both modes drive headless Chromium (via [Playwright](https://playwright.dev/python/)) through the SOCKS proxy of Tor Browser or of a `tor` service, check that traffic really leaves via Tor, never resolve names locally and **never overwrite** a file: if a name is taken, the new copy gets a timestamp suffix.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["🧅 Leak site<br/>(start URL)"] -->|Tor SOCKS| B["📸 Capture"]
+    B --> C[("📁 Output folder<br/>PNG · HTML · JSON · CSV")]
+    C -->|read offline| D["☑️ Selection window<br/>folders · types · names · groups"]
+    D -->|current .onion address| E["📥 Download mode"]
+    E -->|Tor SOCKS| A
+    E --> F[("🗂️ __downloads<br/>tree/ or flat/ + manifest")]
+```
+
+1. **Capture** walks every folder under the start URL and saves screenshot, HTML and a hashed JSON record of each. Files are only listed.
+2. Later, **download mode** reads the capture offline and shows the whole tree in a window, where you choose what you need.
+3. You give the site's **current** address. Each file is found by its path below it and downloaded over Tor into a separate folder, with a manifest.
+
+## Quick start
+
+> [!NOTE]
+> You need **Python 3.9+** and **[Tor Browser](https://www.torproject.org/download/)** running and connected (or a `tor` service on port 9050).
+
+```sh
+pip install playwright
+python -m playwright install chromium
+python ransomware_leak_site_snapshot.py
+```
+
+A window asks what you want to do: **Capture** or **Download files from a capture**. Fill in the form and press Start.
 
 ## Install
 
-Windows (PowerShell):
+<details open>
+<summary><b>Windows (PowerShell)</b></summary>
 
 ```powershell
 mkdir C:\Tools\ransomware-leak-site-snapshot; cd C:\Tools\ransomware-leak-site-snapshot
@@ -61,7 +143,10 @@ python -m playwright install chromium
 
 If PowerShell refuses to run `Activate.ps1`, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
 
-Linux and macOS:
+</details>
+
+<details>
+<summary><b>Linux and macOS</b></summary>
 
 ```sh
 python3 -m venv .venv && . .venv/bin/activate
@@ -69,9 +154,13 @@ pip install playwright
 python -m playwright install chromium
 ```
 
+On Linux the menu needs Tk (`sudo apt install python3-tk` on Debian and Ubuntu). Without it, the script falls back to asking for the URL and folder in the console.
+
+</details>
+
 ## Usage
 
-Open Tor Browser, click Connect and leave it open. Then start the script in one of two ways.
+Open Tor Browser, click Connect and leave it open. Then start the script from the menu or from the command line.
 
 ### Menu
 
@@ -81,16 +170,17 @@ Run it with no arguments, or double-click the file on Windows:
 python ransomware_leak_site_snapshot.py
 ```
 
-A double-click uses the Python that Windows associates with `.py` files, not the one in `.venv`, so it only works if Playwright is installed there too (`py -m pip install playwright` and `py -m playwright install chromium`). Otherwise activate `.venv` and run the command above.
-
 A window asks what you want to do:
 
-- **Capture**: shows the capture options (start URL, output folder, Tor, timeouts and the rest of the table below).
-- **Download files from a capture**: shows only what download mode needs: the output folder of an earlier capture, the current start URL (it can stay empty and be given later), layout, download folder and the Tor settings. Then the selection window opens, see [Selective download](#selective-download).
+| Button | What it shows |
+|---|---|
+| **Capture** | The capture options: start URL, output folder, Tor, timeouts and the rest of the [options](#options). |
+| **Download files from a capture** | Only what download mode needs: the output folder of an earlier capture, the current start URL (it can stay empty and be given later), layout, download folder and the Tor settings. Then the [selection window](#selective-download) opens. |
 
 Each form has a Browse button for folders, a Back button and a Start button. The window closes when you press Start, and the log shows in the console. When the run ends, the console stays open until you press Enter.
 
-On Linux the menu needs Tk (`sudo apt install python3-tk` on Debian and Ubuntu). Without it, the script falls back to asking for the URL and folder in the console.
+> [!TIP]
+> A double-click uses the Python that Windows associates with `.py` files, not the one in `.venv`, so it only works if Playwright is installed there too (`py -m pip install playwright` and `py -m playwright install chromium`). Otherwise activate `.venv` and run the command above.
 
 ### Command line
 
@@ -104,38 +194,74 @@ If `--url` or `--dest` is missing, the script asks for it in the console.
 
 Either way, it finds Tor on 9150 or 9050, checks through `check.torproject.org` that traffic really leaves via Tor, and starts crawling.
 
-To resume, run the same command again. Progress is stored by path relative to the start URL, so a resume also works after the `.onion` address changes, as long as the folder tree is the same.
+**Resume:** run the same command again. Progress is stored by path relative to the start URL, so a resume also works after the `.onion` address changes, as long as the folder tree is the same.
 
-If the site puts a queue page or a captcha in front of the listing, use `--pause-first`. The browser opens visibly on the start page, you get through it yourself, press Enter, and the crawl continues with that session's cookies. The script does not try to solve or skip these pages.
+> [!TIP]
+> If the site puts a queue page or a captcha in front of the listing, use `--pause-first`. The browser opens visibly on the start page, you get through it yourself, press Enter, and the crawl continues with that session's cookies. The script does not try to solve or skip these pages.
 
-### Options
+## Selective download
 
-| Option | Default | What it does |
+After a capture, the output folder holds the whole tree: every folder and every file the listings showed. Download mode reads that offline and lets you choose which files to fetch. The site's address can change in the meantime: you give the current start URL, and each file is looked up by its path below it.
+
+```sh
+python ransomware_leak_site_snapshot.py --download --dest "D:\cases\acme\leak_capture"
+```
+
+From the menu, press **Download files from a capture**, choose the output folder of the capture and press Start. The URL can stay empty: it is asked later.
+
+### The selection window
+
+```
+┌ Filters ─────────────────────────────────────────────────┐
+│ File types:  .pdf   412    Name: [*invoice*        ]     │
+│              .xlsx  230    [ ] Only inside highlighted   │
+│              .zip    18    [Select matching] [Deselect]  │
+├──────────────────────────────────────────────────────────┤
+│ ◪ /                                1240                  │
+│  ├ ☑ Finance/                       320                  │
+│  │  ├ ☑ 2023/                       120                  │
+│  │  └ ☑ invoice.pdf                       .pdf           │
+│  └ ☐ HR/                            900                  │
+├──────────────────────────────────────────────────────────┤
+│ Selected: 320 of 1240 (.pdf 200, .xlsx 120)              │
+│              [Save group...] [Load group...] [Download...]│
+└──────────────────────────────────────────────────────────┘
+```
+
+- **Tick** the box next to a folder or file. A folder ticks or unticks everything under it; a half-filled box means part of it is chosen.
+- **Filters**: choose one or more file types from the list (with how many files each has) and/or a name pattern such as `*invoice*`, then *Select matching* or *Deselect matching*. Tick *Only inside the highlighted folder* to limit it to one branch.
+- **Groups**: *Save group* stores the current selection in `_selections/<name>.json` in the output folder; *Load group* brings it back, replacing or adding to the selection. Groups hold paths, not addresses, so they keep working when the address changes.
+- **Download...** asks for the current start URL, the layout and the download folder.
+
+### Layouts
+
+| Layout | Where files go | Good for |
 |---|---|---|
-| `--dest PATH` | asked at startup | Output folder |
-| `--url URL` | asked at startup | Start URL |
-| `--tor-host HOST` | `127.0.0.1` | Host of the Tor SOCKS proxy |
-| `--tor-port PORT` | 9150, then 9050 | Port of the Tor SOCKS proxy |
-| `--timeout SEC` | 120 | Page load timeout |
-| `--attempts N` | 4 | Attempts per page before it is marked failed |
-| `--delay SEC` | 2 | Pause between pages |
-| `--max-depth N` | 50 | Deepest folder level followed, as a guard against link loops |
-| `--max-pages N` | 0 (no limit) | Stop after N pages in this run |
-| `--headed` | off | Show the browser window |
-| `--pause-first` | off | Open the start page and wait for Enter before crawling |
-| `--no-js` | off | Turn JavaScript off on the site |
-| `--extensionless-dirs` | off | Treat in-scope links with no trailing `/` and no file extension as folders |
-| `--no-retry-failed` | off | Skip pages that failed in earlier runs instead of trying them again |
-| `--skip-tor-check` | off | Don't query `check.torproject.org` at startup. Useful if that site is down; `.onion` addresses still only resolve through Tor |
-| `--tor-wait-max SEC` | 900 | How long to wait for Tor to come back after a disconnect before saving and exiting |
-| `-v`, `--verbose` | off | Also log HTTP status and content type of each response, every link found and whether it was followed, `Retry-After` waits and state saves |
-| `--download` | off | Download mode, see [Selective download](#selective-download) |
-| `--selection FILE` | none | Download mode: a saved group of files; skips the selection window |
-| `--layout tree\|flat` | `tree` | Download mode: rebuild the folders 1:1, or put every file in one folder |
-| `--download-dir PATH` | `__downloads` inside `--dest` | Download mode: where downloaded files go |
-| `--redownload` | off | Download mode: download again files already downloaded in that layout |
+| **1. Rebuild the folder tree** (`tree`) | `__downloads/tree/`, in the same folders as the capture, but only those on the way to a chosen file | Keeping the context of where each file was published |
+| **2. Files only** (`flat`) | `__downloads/flat/`, all in one folder. Same name twice: the second gets a `~hash` suffix | Handing a set of files to an analyst. The original path stays in the manifest |
 
-Pages that failed in an earlier run are retried automatically unless you pass `--no-retry-failed`. If Tor goes away mid-run, the script waits for it to come back (15 minutes by default, see `--tor-wait-max`), then saves and exits.
+### Without the window
+
+List the files in a group file (JSON from *Save group*, or a `.txt` with one path per line, as in the `file_rel` column of the manifest):
+
+```sh
+python ransomware_leak_site_snapshot.py --download --dest "D:\cases\acme\leak_capture" --selection "D:\cases\acme\leak_capture\_selections\finance.json" --layout flat --url http://yyyyy.onion/path/
+```
+
+### How downloaded files are handled
+
+> [!WARNING]
+> Treat every downloaded file as **malicious** and **confidential**. Analyse it only in an isolated environment.
+
+- 🧅 Downloads go through the same Tor proxy, with the same checks, as the capture.
+- 🚫 In the browser, JavaScript is off and nothing but the requested file is loaded, so a file shown in the tab (text, HTML, images) cannot run code or pull in anything else.
+- 🔒 Files are only written to disk: never opened, run or extracted. On Windows each file gets the "downloaded from the internet" mark, so opening it shows a warning.
+- 💾 A file is written as `.part` and renamed when complete. Nothing is ever overwritten: a second copy gets a timestamp suffix.
+- ⚠️ If the server returns an HTML page where a file was expected (an error page served with status 200), nothing is saved and the file is marked `suspect`.
+- 🧾 `_download_manifest.csv` gets a row for every file: time, path on the site, URL used, local path, size, SHA-256, content type, HTTP status and result (`ok`, `suspect`, `denied`, `http_error`, `failed`).
+- ⏯️ `_download_state.json` remembers what was downloaded and what is left. Stop with Ctrl+C and start again: files already downloaded are marked in the window and skipped, and those left over are preselected.
+
+If the site asks for a captcha, add `--pause-first`: the browser opens visibly with JavaScript on, you get through, press Enter, and the download carries on without JavaScript using that session's cookies.
 
 ## Output
 
@@ -173,46 +299,65 @@ Remote names are adjusted to what Windows allows: forbidden characters become `_
 
 Files that were already in the output folder before the first run are not touched. Since they don't follow the `__page.*` naming, the script does not count them as captured.
 
-## Selective download
+## Options
 
-After a capture, the output folder holds the whole tree: every folder and every file the listings showed. Download mode reads that offline and lets you choose which files to fetch. The site's address can change in the meantime: you give the current start URL, and each file is looked up by its path below it.
+<details>
+<summary><b>Capture options</b></summary>
 
-```sh
-python ransomware_leak_site_snapshot.py --download --dest "D:\cases\acme\leak_capture"
-```
+| Option | Default | What it does |
+|---|---|---|
+| `--dest PATH` | asked at startup | Output folder |
+| `--url URL` | asked at startup | Start URL |
+| `--max-depth N` | 50 | Deepest folder level followed, as a guard against link loops |
+| `--max-pages N` | 0 (no limit) | Stop after N pages in this run |
+| `--no-js` | off | Turn JavaScript off on the site |
+| `--extensionless-dirs` | off | Treat in-scope links with no trailing `/` and no file extension as folders |
+| `--no-retry-failed` | off | Skip pages that failed in earlier runs instead of trying them again |
 
-From the menu, press **Download files from a capture**, choose the output folder of the capture and press Start. The URL can stay empty: it is asked later.
+Pages that failed in an earlier run are retried automatically unless you pass `--no-retry-failed`.
 
-A window shows the folder tree:
+</details>
 
-- **Tick** the box next to a folder or file. A folder ticks or unticks everything under it; a half-filled box means part of it is chosen.
-- **Filters**: choose one or more file types from the list (with how many files each has) and/or a name pattern such as `*invoice*`, then *Select matching* or *Deselect matching*. Tick *Only inside the highlighted folder* to limit it to one branch.
-- **Groups**: *Save group* stores the current selection in `_selections/<name>.json` in the output folder; *Load group* brings it back, replacing or adding to the selection. Groups hold paths, not addresses, so they keep working when the address changes.
-- **Download...** asks for the current start URL, the layout and the download folder:
-  1. **Rebuild the folder tree**: `__downloads/tree/` gets the same folders as the capture, but only those on the way to a chosen file, and they hold only the chosen files.
-  2. **Files only**: every file goes in `__downloads/flat/`. Two files with the same name: the second gets a `~hash` suffix. The original path is always in the manifest.
+<details>
+<summary><b>Download options</b></summary>
 
-Without a window, list the files in a group file (JSON from *Save group*, or a `.txt` with one path per line, as in the `file_rel` column of the manifest):
+| Option | Default | What it does |
+|---|---|---|
+| `--download` | off | Download mode: choose files from the capture in `--dest` and download them |
+| `--url URL` | asked in the window | The site's start URL **now**; may differ from the one used for the capture |
+| `--selection FILE` | none | A saved group of files (`.json` or `.txt`); skips the selection window |
+| `--layout tree\|flat` | `tree` | Rebuild the folders 1:1, or put every file in one folder |
+| `--download-dir PATH` | `__downloads` inside `--dest` | Where downloaded files go |
+| `--redownload` | off | Download again files already downloaded in that layout |
 
-```sh
-python ransomware_leak_site_snapshot.py --download --dest "D:\cases\acme\leak_capture" --selection "D:\cases\acme\leak_capture\_selections\finance.json" --layout flat --url http://yyyyy.onion/path/
-```
+</details>
 
-How the files are handled:
+<details>
+<summary><b>Tor, browser and general options</b> (both modes)</summary>
 
-- Downloads go through the same Tor proxy, with the same checks, as the capture.
-- In the browser, JavaScript is off and nothing but the requested file is loaded, so a file shown in the tab (text, HTML, images) cannot run code or pull in anything else.
-- Files are only written to disk: never opened, run or extracted. On Windows each file gets the "downloaded from the internet" mark, so opening it shows a warning.
-- A file is written as `.part` and renamed when complete. Nothing is ever overwritten: a second copy gets a timestamp suffix.
-- If the server returns an HTML page where a file was expected (an error page served with status 200), nothing is saved and the file is marked `suspect`.
-- `_download_manifest.csv` gets a row for every file: time, path on the site, URL used, local path, size, SHA-256, content type, HTTP status and result (`ok`, `suspect`, `denied`, `http_error`, `failed`).
-- `_download_state.json` remembers what was downloaded and what is left. Stop with Ctrl+C and start again: files already downloaded are marked in the window and skipped, and those left over are preselected.
+| Option | Default | What it does |
+|---|---|---|
+| `--tor-host HOST` | `127.0.0.1` | Host of the Tor SOCKS proxy |
+| `--tor-port PORT` | 9150, then 9050 | Port of the Tor SOCKS proxy |
+| `--timeout SEC` | 120 | Page load timeout |
+| `--attempts N` | 4 | Attempts per page or file before it is marked failed |
+| `--delay SEC` | 2 | Pause between pages or files |
+| `--headed` | off | Show the browser window |
+| `--pause-first` | off | Open the start page and wait for Enter before starting |
+| `--skip-tor-check` | off | Don't query `check.torproject.org` at startup. Useful if that site is down; `.onion` addresses still only resolve through Tor |
+| `--tor-wait-max SEC` | 900 | How long to wait for Tor to come back after a disconnect before saving and exiting |
+| `-v`, `--verbose` | off | Also log HTTP status and content type of each response, every link found and whether it was followed, `Retry-After` waits and state saves |
 
-If the site asks for a captcha, add `--pause-first`: the browser opens visibly with JavaScript on, you get through, press Enter, and the download carries on without JavaScript using that session's cookies.
+If Tor goes away mid-run, the script waits for it to come back (15 minutes by default, see `--tor-wait-max`), then saves and exits. It leaves 401, 403 and 451 responses alone: they are logged and never retried. On 429 and 503 it waits, honouring `Retry-After`, and tries again.
+
+</details>
 
 ## Tor and leaks
 
-When a proxy is set, Chromium starts with `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`, so no hostname is resolved locally, and WebRTC is limited to the proxy. Plain Chromium is still not Tor Browser: its fingerprint is that of a normal headless Chrome. For documenting a site this does not matter. If you need anonymity against the site operator, this is the wrong tool.
+When a proxy is set, Chromium starts with `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`, so no hostname is resolved locally, and WebRTC is limited to the proxy.
+
+> [!IMPORTANT]
+> Plain Chromium is still not Tor Browser: its fingerprint is that of a normal headless Chrome. For documenting a site this does not matter. If you need anonymity against the site operator, this is the wrong tool.
 
 ## Limits
 
@@ -226,4 +371,4 @@ When a proxy is set, Chromium starts with `--host-resolver-rules="MAP * ~NOTFOUN
 
 ## License
 
-[MIT](LICENSE). The license grants the rights to use, copy and modify the code; it does not authorise any particular use of it. The disclaimer at the top of this README still applies.
+[MIT](LICENSE). The license grants the rights to use, copy and modify the code; it does not authorise any particular use of it. The [disclaimer](#disclaimer) above still applies.
