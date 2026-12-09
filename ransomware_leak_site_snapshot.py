@@ -75,6 +75,10 @@ INDEX_FILE = "_capture_index.csv"
 FILE_LIST = "_file_list.csv"    # one row per file seen in a listing (never downloaded)
 LOG_FILE = "_capture.log"
 TREE_FILE = "_tree.csv"         # every folder and file in one table, rebuilt at the start and end of each run
+RECORDS_CACHE = "_records_cache.json"   # copy of the page records' useful fields, so they are not all re-read each run
+# Fields of a page record that the file list, the download window and _tree.csv use.
+RECORD_FIELDS = ("url", "relative_path", "captured_utc", "http_status", "saved_files", "subfolders",
+                 "files_listed_not_downloaded")
 
 INDEX_HEADER = ["timestamp_utc", "url", "relative_path", "http_status", "local_folder",
                 "screenshot", "screenshot_sha256", "html", "html_sha256", "metadata",
@@ -237,36 +241,92 @@ def mark_of_the_web(path: str) -> None:
         log.debug("  Could not write Zone.Identifier on %s: %s", path, exc)
 
 
-def iter_page_records(dest: Path):
+def iter_page_records(dest: Path, stats: dict | None = None):
     """Yield (local folder, file name, record) for every __page*.json saved under `dest`.
 
     Download roots (folders holding a download state or manifest) are skipped:
     they hold files from the site, and one of those could be named __page.json.
+
+    Records are kept in _records_cache.json with the size and modification time
+    of their file. A record whose file has not changed is taken from there; new
+    or changed ones are read from disk. The cache is only a shortcut: the folder
+    tree is still walked every time, and a missing or damaged cache only means
+    every record is read again. `stats`, if given, gets the counts "cached",
+    "read" and "skipped".
     """
     stem, ext = os.path.splitext(META_NAME)
     pattern = re.compile(re.escape(stem) + r"(_\d{8}T\d{6}Z(_\d+)?)?" + re.escape(ext) + "$")
     base = long_path(dest)
     if not os.path.isdir(base):
         return
-    for root, dirs, files in os.walk(base):
-        if DOWNLOAD_STATE in files or DOWNLOAD_MANIFEST in files:
-            dirs[:] = []
+    cache_path = dest / RECORDS_CACHE
+    try:
+        with open(long_path(cache_path), "r", encoding="utf-8") as handle:
+            cached = json.load(handle)
+        old = cached.get("records", {}) if cached.get("version") == 1 else {}
+    except (OSError, ValueError, AttributeError):
+        old = {}
+    new: dict[str, dict] = {}
+    counts = {"cached": 0, "read": 0, "skipped": 0}
+    last_note = time.monotonic()
+    stack = [""]
+    while stack:
+        local = stack.pop()
+        folder = os.path.join(base, *local.split("/")) if local else base
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name)
+        except OSError as exc:
+            log.warning("Could not list %s (%s)", local or ".", exc)
             continue
-        dirs.sort()
-        local = os.path.relpath(root, base).replace(os.sep, "/")
-        local = "" if local == "." else local
-        for name in sorted(files):
-            if not pattern.match(name):
+        names = {e.name for e in entries}
+        if DOWNLOAD_STATE in names or DOWNLOAD_MANIFEST in names:
+            continue
+        subdirs = []
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                subdirs.append(f"{local}/{entry.name}" if local else entry.name)
                 continue
+            if not pattern.match(entry.name):
+                continue
+            key = f"{local}/{entry.name}" if local else entry.name
             try:
-                with open(os.path.join(root, name), "r", encoding="utf-8") as handle:
-                    meta = json.load(handle)
-                if not isinstance(meta, dict) or not isinstance(meta.get("files_listed_not_downloaded"), list):
-                    raise ValueError("not a page record")
-            except (OSError, ValueError) as exc:
-                log.warning("Skipped %s/%s (%s)", local or ".", name, exc)
+                info = entry.stat()
+                sig = [info.st_size, info.st_mtime_ns]
+            except OSError:
+                sig = None
+            hit = old.get(key)
+            if sig and hit and hit.get("sig") == sig:
+                counts["cached"] += 1
+                new[key] = hit
+            else:
+                counts["read"] += 1
+                try:
+                    with open(entry.path, "r", encoding="utf-8") as handle:
+                        meta = json.load(handle)
+                    if not isinstance(meta, dict) or not isinstance(meta.get("files_listed_not_downloaded"), list):
+                        raise ValueError("not a page record")
+                    hit = {"sig": sig, "meta": {k: meta[k] for k in RECORD_FIELDS if k in meta}}
+                except (OSError, ValueError) as exc:
+                    hit = {"sig": sig, "error": str(exc)}
+                if sig:
+                    new[key] = hit
+                if time.monotonic() - last_note > 10:
+                    last_note = time.monotonic()
+                    log.info("  ... %d page records read from disk, %d from cache so far",
+                             counts["read"], counts["cached"])
+            if "error" in hit:
+                counts["skipped"] += 1
+                log.warning("Skipped %s/%s (%s)", local or ".", entry.name, hit["error"])
                 continue
-            yield local, name, meta
+            yield local, entry.name, hit["meta"]
+        stack.extend(reversed(subdirs))
+    if stats is not None:
+        stats.update(counts)
+    if counts["read"] or len(new) != len(old):
+        try:
+            write_json_atomic(cache_path, {"version": 1, "records": new})
+        except OSError as exc:
+            log.debug("Could not save %s: %s", RECORDS_CACHE, exc)
 
 
 def write_new(folder: Path, name: str, data: bytes, stamp: str) -> str:
@@ -1115,11 +1175,11 @@ class Inventory:
         self.records = 0
 
     @classmethod
-    def load(cls, dest: Path) -> "Inventory":  # pylint: disable=too-many-locals
+    def load(cls, dest: Path, stats: dict | None = None) -> "Inventory":  # pylint: disable=too-many-locals
         """Read every page record under `dest`. Where a file was listed more than once, the latest wins."""
         inv = cls()
         latest = ""
-        for local, name, meta in iter_page_records(dest):
+        for local, name, meta in iter_page_records(dest, stats):
             prefix = record_prefix(meta)
             if prefix is None:
                 log.warning("Skipped %s/%s (start path not recognised)", local or ".", name)
@@ -1261,8 +1321,10 @@ def write_tree(dest: Path, download_root: Path | None = None, inventory: "Invent
     download state, so it is aligned with them whatever happened before (no file,
     an old version, a crash). Never stops the run: a failure is only logged.
     """
+    log.info("Updating %s ...", TREE_FILE)
+    started = time.monotonic()
     try:
-        line = _write_tree(dest, download_root or dest / DOWNLOAD_DIR, inventory)
+        line, stats = _write_tree(dest, download_root or dest / DOWNLOAD_DIR, inventory)
     except Exception as exc:  # pylint: disable=broad-exception-caught  # a side table must not stop the run
         log.warning("Could not write %s (%s). If it is open in Excel, close it: it is rebuilt at the next "
                     "start or end of a run.", TREE_FILE, exc)
@@ -1272,18 +1334,21 @@ def write_tree(dest: Path, download_root: Path | None = None, inventory: "Invent
             pass
         return
     if line:
-        log.info(line)
         RUN_SUMMARY["tree"] = line
+        log.info("%s (%.1f s%s)", line, time.monotonic() - started,
+                 f"; page records: {stats['read']} read from disk, {stats['cached']} from cache" if stats else "")
 
 
 def _write_tree(dest: Path, download_root: Path,  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
-                inventory: "Inventory | None") -> str | None:
-    """Body of write_tree(). Returns the line for the log, or None if there is nothing to write yet."""
-    inv = inventory or Inventory.load(dest)
+                inventory: "Inventory | None") -> tuple[str | None, dict]:
+    """Body of write_tree(). Returns the summary line (None if there is nothing to write yet) and the
+    page-record read counts (empty when the inventory was passed in)."""
+    stats: dict = {}
+    inv = inventory or Inventory.load(dest, stats)
     state_path = dest / STATE_FILE
     state = State.load(state_path) if os.path.exists(long_path(state_path)) else None
     if not inv.pages and not state:
-        return None
+        return None, stats
     base_url = (state.origin.get("base_url") if state else None) or inv.base_url
     scope = Scope(base_url) if base_url else None
     dstate = DownloadState.load(download_root) if os.path.isdir(long_path(download_root)) else None
@@ -1388,7 +1453,7 @@ def _write_tree(dest: Path, download_root: Path,  # pylint: disable=too-many-loc
     n_down = sum(1 for rel in inv.files if rel in downloaded)
     return (f"{TREE_FILE}: {len(folders)} folders ("
             + ", ".join(f"{k} {v}" for k, v in sorted(by_status.items(), key=lambda kv: -kv[1]))
-            + f"), {len(inv.files)} files ({n_down} downloaded).")
+            + f"), {len(inv.files)} files ({n_down} downloaded)."), stats
 
 
 class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes

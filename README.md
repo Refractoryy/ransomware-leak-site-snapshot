@@ -272,6 +272,7 @@ leak_capture/
 ├── _file_list.csv             one row per file listed on any page, with its folder and URL (semicolon-separated);
 │                              if missing at start, it is rebuilt from the __page.json files already saved
 ├── _tree.csv                  the whole site in one table: every folder and file, with status (see below)
+├── _records_cache.json        copy of the __page.json fields the tool reads, so a resume does not re-read them all
 ├── _capture.log
 ├── _session_20261209T101500Z.json   start time, Tor exit IP, browser version, operator
 ├── __page.png                 the start page
@@ -298,7 +299,7 @@ leak_capture/
 
 ### `_tree.csv`: the whole site in one table
 
-One row per folder and per file, in tree order: each folder comes first, then its files, then its subfolders, so filtering on `parent` or on the start of `path` in Excel gives the content of a folder. It is rebuilt from scratch at the start and at the end of every capture or download run (also after Ctrl+C, a Tor outage or an error), from the `__page.json` files, `_capture_state.json` and `__downloads/_download_state.json`. So it is always aligned with them: if it is missing, old or edited by hand it is simply written again, and captures started before it existed get one at their next run. Opening the download window and closing it rebuilds it offline, without Tor. If it is open in Excel when a run tries to rewrite it, the run carries on and logs a warning; close it and it is rewritten at the next start or end of a run.
+One row per folder and per file, in tree order: each folder comes first, then its files, then its subfolders, so filtering on `parent` or on the start of `path` in Excel gives the content of a folder. It is rebuilt from scratch at the start and at the end of every capture or download run (also after Ctrl+C, a Tor outage or an error), from the `__page.json` files, `_capture_state.json` and `__downloads/_download_state.json`. So it is always aligned with them: if it is missing, old or edited by hand it is simply written again, and captures started before it existed get one at their next run. Opening the download window and closing it rebuilds it offline, without Tor. The console shows `Updating _tree.csv ...` while it works and then how long it took. To make this fast on large captures, the useful fields of every `__page.json` are kept in `_records_cache.json` with the file's size and modification time: only new or changed records are read from disk, the others come from the cache. The cache is only a shortcut: the folder tree is still walked every time, and deleting it (or a damaged copy) only means everything is read again once. The `__page.json` files stay the evidence. If it is open in Excel when a run tries to rewrite it, the run carries on and logs a warning; close it and it is rewritten at the next start or end of a run.
 
 | Column | Content |
 | --- | --- |
