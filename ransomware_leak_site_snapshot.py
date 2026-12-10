@@ -166,7 +166,7 @@ def long_path(path: Path | str) -> str:
 
 
 _RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
-             *(f"{dev}{n}" for dev in ("COM", "LPT") for n in (*"123456789", "¹", "²", "³"))}
+             *(f"{dev}{n}" for dev in ("COM", "LPT") for n in (*"123456789", "\u00b9", "\u00b2", "\u00b3"))}
 # Characters Windows refuses in a name, control characters, and the invisible
 # direction marks a remote name can use to disguise its extension
 # ("invoice" + U+202E + "fdp.exe" is shown as "invoiceexe.pdf").
@@ -1836,7 +1836,7 @@ def _write_tree(dest: Path, download_root: Path,  # pylint: disable=too-many-loc
 PAGE_RECORD_RE = re.compile(r"^__page(_\d{8}T\d{6}Z(_\d+)?)?\.json$")
 PAGE_FILE_RE = re.compile(r"^__page(_dom)?(_\d{8}T\d{6}Z(_\d+)?)?\.(png|html)$")
 # Characters XML 1.0 does not allow, even escaped. A site can put them in titles and names.
-_XML_INVALID_RE = re.compile("[^\t\n\r\x20-퟿-�\U00010000-\U0010ffff]")
+_XML_INVALID_RE = re.compile(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 
 def _walk(base: Path, stop_at_download_roots: bool):
