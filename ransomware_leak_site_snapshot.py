@@ -114,6 +114,24 @@ RETRY = {408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
 MAX_RETRY_AFTER = 600               # seconds: longest Retry-After honoured
 MAX_PAGE_BYTES = 50 * 1024 * 1024   # a directory page larger than this is not saved (outcome too_large)
 MIN_FREE_BYTES = 1024 ** 3          # below this much free disk space the run saves its progress and stops
+MAX_FILE_BYTES = 20 * 1024 ** 3     # a downloaded file larger than this is cancelled (outcome too_large)
+MAX_INLINE_BYTES = MAX_PAGE_BYTES   # a file the browser shows instead of downloading is read into memory: keep it small
+DOWNLOAD_STALL_SECONDS = 300        # a download that receives nothing for this long is cancelled and tried again
+DOWNLOAD_MAX_SECONDS = 6 * 3600     # a download still running after this long is cancelled (outcome failed)
+INCOMING_DIR = "_incoming"          # inside the download root: where Chromium writes a file while it arrives
+# Extensions that Windows Explorer acts on just because a folder is shown (icons, links, locations), and types that
+# run when opened. A downloaded file whose name ends in one of them gets ".download" appended, so that browsing the
+# download folder does nothing and a double-click does not run it. The original name stays in the manifest.
+INERT_SUFFIX = ".download"
+RISKY_EXTS = {
+    ".url", ".lnk", ".library-ms", ".searchconnector-ms", ".scf", ".website", ".desktop", ".settingcontent-ms",
+    ".appref-ms", ".application", ".theme", ".themepack", ".deskthemepack", ".msc", ".cpl", ".inf", ".reg",
+    ".exe", ".com", ".scr", ".pif", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".wsf",
+    ".wsh", ".hta", ".msi", ".msp", ".msix", ".appx", ".appinstaller", ".jar", ".dll", ".sys", ".ocx", ".gadget",
+    ".iso", ".img", ".vhd", ".vhdx", ".xll", ".sh", ".command", ".app", ".py", ".pyw",
+}
+# A folder name ending in ".{GUID}" is opened by Explorer as the shell object of that GUID, not as a folder.
+_SHELL_JUNCTION_RE = re.compile(r"\.\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}$", re.IGNORECASE)
 
 log = logging.getLogger("ransomware_leak_site_snapshot")
 
@@ -183,6 +201,8 @@ def safe_name(segment: str) -> str:
         name = "_"
     if name.split(".")[0].rstrip(" ").upper() in _RESERVED:
         name = "_" + name
+    if _SHELL_JUNCTION_RE.search(name):    # "Invoices.{21EC2020-...}" would open as Control Panel in Explorer
+        name += "_"
     if len(name) > 120:
         name = name[:110] + "~" + hashlib.sha1(segment.encode("utf-8")).hexdigest()[:8]
     return name
@@ -196,6 +216,23 @@ def safe_file_name(name: str) -> str:
         return safe_name(name)
     ext = _UNSAFE_RE.sub("_", ext).rstrip(" .")
     return safe_name(stem) + ext
+
+
+def inert_name(name: str) -> str:
+    """`name` with INERT_SUFFIX appended when its extension is one Explorer acts on or one that runs when opened."""
+    ext = os.path.splitext(name)[1].lower()
+    if ext in RISKY_EXTS or name.lower() == "desktop.ini":
+        return name + INERT_SUFFIX
+    return name
+
+
+def ascii_int(value: str) -> int | None:
+    """The integer written in `value` with ASCII digits only, or None.
+
+    A superscript two passes str.isdigit() but int() rejects it: a header must not stop the run that way.
+    """
+    value = value.strip()
+    return int(value) if re.fullmatch(r"[0-9]{1,20}", value) else None
 
 
 def printable(text: object, keep: str = "") -> str:
@@ -312,6 +349,35 @@ def make_private_dirs(root: Path, folder: Path) -> None:
     for _ in range(steps + 1):
         os.chmod(path, stat.S_IRWXU)
         path = path.parent
+
+
+def incoming_names(folder: Path | None, sizes: bool = False):
+    """Names of the files in the incoming download folder (a set), or {name: size} with sizes=True."""
+    found: dict[str, int] = {}
+    if folder is not None:
+        try:
+            for entry in os.scandir(long_path(folder)):
+                if entry.is_file(follow_symlinks=False):
+                    try:
+                        found[entry.name] = entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        found[entry.name] = 0
+        except OSError:
+            pass
+    return found if sizes else set(found)
+
+
+def clear_incoming(folder: Path) -> None:
+    """Delete what an interrupted download run left in the incoming folder: unfinished transfers of the browser,
+    never evidence (a finished file is copied out and its incoming copy deleted at once)."""
+    names = incoming_names(folder)
+    for name in names:
+        try:
+            os.remove(long_path(folder / name))
+        except OSError as exc:
+            log.warning("Could not delete %s/%s left by an interrupted download (%s)", INCOMING_DIR, name, exc)
+    if names:
+        log.info("Deleted %d unfinished transfers left in %s by an interrupted download.", len(names), INCOMING_DIR)
 
 
 def free_disk_bytes(path: Path) -> int | None:
@@ -730,10 +796,8 @@ class DiskFull(Exception):
 
 def retry_after_seconds(value: str) -> float | None:
     """Wait asked for by a Retry-After header in seconds, capped at MAX_RETRY_AFTER; None if absent."""
-    value = value.strip()
-    if not value.isdigit():
-        return None
-    return float(min(int(value), MAX_RETRY_AFTER))
+    seconds = ascii_int(value)
+    return None if seconds is None else float(min(seconds, MAX_RETRY_AFTER))
 
 
 @dataclass
@@ -785,10 +849,11 @@ class BrowserSession:  # pylint: disable=too-many-instance-attributes
     in the tab instead of downloaded cannot run code or pull in other content.
     """
 
-    def __init__(self, playwright, cfg: Config, downloads: bool = False):
+    def __init__(self, playwright, cfg: Config, downloads: bool = False, downloads_path: Path | None = None):
         self.playwright = playwright
         self.cfg = cfg
         self.downloads = downloads
+        self.downloads_path = downloads_path   # where Chromium writes a file while it arrives (download mode)
         self.browser = None
         self.context = None
         self.page = None
@@ -799,6 +864,9 @@ class BrowserSession:  # pylint: disable=too-many-instance-attributes
     def start(self) -> None:
         """Launch Chromium and open one tab."""
         options = {"headless": not self.cfg.headed}
+        if self.downloads_path:
+            # On the disk of the download folder, where the free space is watched, not in the system temp folder.
+            options["downloads_path"] = str(self.downloads_path)
         if self.cfg.proxy:
             options["proxy"] = {"server": self.cfg.proxy}
             options["args"] = [
@@ -1027,17 +1095,27 @@ class Archiver:
         """Split the page's links into in-scope directories, in-scope files and a count of the rest."""
         parser = LinkParser()
         parser.feed(html)
-        base = urljoin(page_url, parser.base) if parser.base else page_url
+        base = page_url
+        if parser.base:
+            try:
+                base = urljoin(page_url, parser.base)
+            except ValueError:     # e.g. <base href="http://[x/">: the site cannot stop the crawl with it
+                log.debug("    malformed <base href>, ignored: %s", parser.base[:200])
         subdirs, files, external, seen = [], [], 0, set()
         for href, text in parser.links:
             href = href.strip()
             if not href or href.startswith(("#", "javascript:", "mailto:", "data:", "tel:")):
                 continue
-            target = normalize(urljoin(base, href))
+            try:
+                target = normalize(urljoin(base, href))
+                rel = self.scope.relative(target)
+            except ValueError:     # a malformed link is skipped, not allowed to stop the page
+                log.debug("    malformed link, ignored: %s", href[:200])
+                external += 1
+                continue
             if target in seen:
                 continue
             seen.add(target)
-            rel = self.scope.relative(target)
             if rel is None:
                 log.debug("    out of scope, ignored: %s", target)
                 external += 1
@@ -1096,9 +1174,9 @@ class Archiver:
             raise Retryable(f"HTTP {status}", retry_after_seconds(resp.headers.get("retry-after", "")))
         if status >= 400:
             return Outcome("http_error", f"HTTP {status}")
-        length = resp.headers.get("content-length", "").strip()
-        if length.isdigit() and int(length) > MAX_PAGE_BYTES:
-            return Outcome("too_large", f"page of {int(length)} bytes, over the {MAX_PAGE_BYTES // 1024 ** 2} MB "
+        length = ascii_int(resp.headers.get("content-length", ""))
+        if length is not None and length > MAX_PAGE_BYTES:
+            return Outcome("too_large", f"page of {length} bytes, over the {MAX_PAGE_BYTES // 1024 ** 2} MB "
                                         f"limit; not saved")
         final_url = self.session.page.url
         final_rel = self.scope.relative(normalize(final_url))
@@ -1255,6 +1333,13 @@ class Archiver:
                 wait = 15 * attempt
                 if not self.session.healthy():
                     self.session.restart()
+            except (TorUnavailable, DiskFull, KeyboardInterrupt):
+                raise
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                # Something the site sent that the code did not expect. Trying again gets the same answer, and
+                # letting it out would stop the run on this page at every resume: record it as failed and go on.
+                log.exception("  Unexpected error")
+                return Outcome("failed", f"unexpected error: {type(exc).__name__}: {printable(exc)[:300]}")
             log.warning("  Attempt %d/%d failed (%s). Next try in %.0f s",
                         attempt, self.cfg.attempts, last_error, wait)
             if attempt < self.cfg.attempts:
@@ -1932,6 +2017,9 @@ def _download_leftovers(dest: Path, root: Path) -> list[dict]:
                 items.append({"path": _shown(dest, root / entry.name), "reason": "left over by an interrupted write"})
     except OSError:
         pass
+    for name in sorted(incoming_names(root / INCOMING_DIR)):
+        items.append({"path": _shown(dest, root / INCOMING_DIR / name),
+                      "reason": "unfinished transfer of an interrupted download (deleted at the next download run)"})
     for layout in LAYOUTS:
         base = root / layout
         if not os.path.isdir(long_path(base)):
@@ -2154,6 +2242,7 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
         self.root = request.root
         self.dstate = DownloadState.load(self.root)
         self.stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
+        self.incoming_before: set[str] = set()
 
     def run(self) -> int:
         """Download every requested file that is not done yet. Returns the process exit code."""
@@ -2175,9 +2264,14 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
             return 0
         log.info("Download: %d files, layout '%s', into %s, from %s", len(todo), req.layout,
                  self.root, self.scope.start_url)
+        incoming = self.root / INCOMING_DIR
+        make_private_dirs(self.root, incoming)
+        ensure_inside(self.root, incoming)
+        clear_incoming(incoming)
         code = 0
         with sync_playwright() as playwright:
-            self.session = BrowserSession(playwright, self.cfg, downloads=not self.cfg.pause_first)
+            self.session = BrowserSession(playwright, self.cfg, downloads=not self.cfg.pause_first,
+                                          downloads_path=incoming)
             try:
                 self.session.start()
                 tor_info = self.check_tor() if (self.cfg.proxy and self.cfg.check_tor) else None
@@ -2241,6 +2335,7 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
         session = self.session
         session.seen_downloads.clear()
         session.nav_responses.clear()
+        self.incoming_before = incoming_names(session.downloads_path)
         resp = None
         try:
             resp = session.page.goto(url, wait_until="load", timeout=self.cfg.timeout * 1000)
@@ -2253,14 +2348,24 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
                 "content_type": nav.headers.get("content-type", "") if nav else ""}
         if download is not None:
             info["url_used"] = download.url
-            failure = download.failure()          # waits until the transfer has ended
-            if failure:
-                raise Retryable(f"download failed: {failure}")
             try:
-                info.update(self._store(item, download.save_as))
-            except UnsafePath as exc:
-                return Outcome("unsafe_path", f"not saved: {exc}", info=info)
-            return Outcome("ok", info=info)
+                stopped = self.wait_for_transfer(download)
+                if stopped is not None:
+                    stopped.info = info
+                    return stopped
+                failure = download.failure()      # the transfer has ended: this returns at once
+                if failure:
+                    raise Retryable(f"download failed: {failure}")
+                try:
+                    info.update(self._store(item, download.save_as))
+                except UnsafePath as exc:
+                    return Outcome("unsafe_path", f"not saved: {exc}", info=info)
+                return Outcome("ok", info=info)
+            finally:
+                try:
+                    download.delete()             # the copy in _incoming; the saved file is elsewhere
+                except PWError:
+                    pass
         if resp is None:
             raise Retryable("navigation aborted and no download started")
         info["url_used"] = session.page.url
@@ -2274,7 +2379,15 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
         if "html" in info["content_type"].lower() and item.ext not in HTML_EXTS:
             return Outcome("suspect", "the server answered with an HTML page instead of the file; not saved",
                            info=info)
-        body = resp.body()   # shown in the tab rather than downloaded (text, images, ...)
+        # Shown in the tab rather than downloaded (text, images, ...): the body is read into memory, so keep it small.
+        length = ascii_int(resp.headers.get("content-length", ""))
+        too_big = Outcome("too_large", f"shown inline and over the {MAX_INLINE_BYTES // 1024 ** 2} MB limit for "
+                                       f"such files; not saved", info=info)
+        if length is not None and length > MAX_INLINE_BYTES:
+            return too_big
+        body = resp.body()
+        if len(body) > MAX_INLINE_BYTES:
+            return too_big
 
         def write_body(path: str) -> None:
             with open(path, "xb") as handle:
@@ -2284,6 +2397,59 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
         except UnsafePath as exc:
             return Outcome("unsafe_path", f"not saved: {exc}", info=info)
         return Outcome("ok", info=info)
+
+    def wait_for_transfer(self, download) -> Outcome | None:
+        """Wait for a download to end. None when it ended (well or not); an Outcome when it was cancelled for good.
+
+        Chromium writes the file as <id>.crdownload in the incoming folder and
+        renames it to <id> at the end. Watching that file, instead of blocking
+        on download.failure(), lets the run cancel a transfer that grows past
+        MAX_FILE_BYTES, receives nothing for DOWNLOAD_STALL_SECONDS (tried
+        again), lasts past DOWNLOAD_MAX_SECONDS, or leaves the disk short.
+        """
+        incoming = self.session.downloads_path
+        if incoming is None:
+            return None
+        started = last_change = time.monotonic()
+        last_size, seen_partial = -1, False
+
+        def cancel() -> None:
+            try:
+                download.cancel()
+                download.failure()
+            except PWError:
+                pass
+
+        while True:
+            sizes = incoming_names(incoming, sizes=True)
+            for name in self.incoming_before:
+                sizes.pop(name, None)
+            partial = [n for n in sizes if n.endswith(".crdownload")]
+            seen_partial = seen_partial or bool(partial)
+            size = sum(sizes.values())
+            if size > MAX_FILE_BYTES:            # checked first: a fast transfer can end between two looks
+                cancel()
+                return Outcome("too_large", f"stopped at {size} bytes, over the limit of {MAX_FILE_BYTES} bytes "
+                                            f"for one file; not saved")
+            if sizes and not partial:
+                return None                      # complete
+            now = time.monotonic()
+            if not sizes and (seen_partial or now - started > 60):
+                return None                      # failed and removed, or never written: failure() says which
+            if size != last_size:
+                last_size, last_change = size, now
+            free = free_disk_bytes(self.root)
+            if free is not None and free < MIN_FREE_BYTES:
+                cancel()
+                raise DiskFull(f"Only {free / 1024 ** 2:.0f} MB free on the disk holding {self.root} while "
+                               f"downloading (the run stops below {MIN_FREE_BYTES / 1024 ** 3:.0f} GB)")
+            if now - last_change > DOWNLOAD_STALL_SECONDS:
+                cancel()
+                raise Retryable(f"no data received for {DOWNLOAD_STALL_SECONDS} s; download cancelled")
+            if now - started > DOWNLOAD_MAX_SECONDS:
+                cancel()
+                return Outcome("failed", f"still running after {DOWNLOAD_MAX_SECONDS // 3600} h; download cancelled")
+            self.session.page.wait_for_timeout(1000)   # lets Playwright process its events meanwhile
 
     def _store(self, item: RemoteFile, writer) -> dict:
         """Have `writer` fill a .part file, then give it its final name. Never replaces an existing file."""
@@ -2296,7 +2462,7 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
         ensure_inside(self.root, folder)
         make_private_dirs(self.root, folder)
         ensure_inside(self.root, folder)      # again, now that it exists: a link would show here
-        name = self._claim(f"{layout}/{local}".rstrip("/"), safe_file_name(item.name), item.rel)
+        name = self._claim(f"{layout}/{local}".rstrip("/"), inert_name(safe_file_name(item.name)), item.rel)
         part = long_path(folder / free_name(folder, name + ".part", self.stamp))
         try:
             writer(part)

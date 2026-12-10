@@ -261,6 +261,8 @@ python ransomware_leak_site_snapshot.py --download --dest "D:\cases\acme\leak_ca
 - 🚫 In the browser, JavaScript is off and nothing but the requested file is loaded, so a file shown in the tab (text, HTML, images) cannot run code or pull in anything else.
 - 🔒 Files are only written to disk: never opened, run or extracted. On Windows each file gets the "downloaded from the internet" mark, so opening it shows a warning. On Linux and macOS each file is saved with mode `0600` (read and write for you, nothing for other users, no execute bit) and the download folders with `0700`. You can still open, copy or move the files as usual, for example into an analysis VM; to run a script or binary there, `chmod +x` it on purpose.
 - 💾 A file is written as `.part` and renamed when complete. Nothing is ever overwritten: a second copy gets a timestamp suffix.
+- 🧷 A file whose extension Windows Explorer acts on by itself (`.url`, `.lnk`, `.library-ms`, `.searchConnector-ms`, `.scf` and similar) or that runs when opened (`.exe`, `.bat`, `.ps1`, `.js`, `.hta`, `.msi`, `.iso` and similar) is saved with `.download` appended: `report.pdf.exe` becomes `report.pdf.exe.download`, so browsing the folder in Explorer contacts nothing and a double-click runs nothing. The name on the site stays in the manifest (`file_rel`). Rename the file inside your analysis environment if you need the original extension there.
+- ⏱️ While a file arrives, Chromium writes it to `__downloads/_incoming/`, on the same disk as the download folder, and the tool watches it: a file over 20 GB is stopped (`too_large`), a transfer that receives nothing for 5 minutes is stopped and tried again, one still running after 6 hours is stopped (`failed`), and the run stops cleanly if free space drops below 1 GB. A file the browser shows instead of downloading is read into memory, so it is not saved above 50 MB.
 - ⚠️ If the server returns an HTML page where a file was expected (an error page served with status 200), nothing is saved and the file is marked `suspect`.
 - 🧾 `_download_manifest.csv` gets a row for every file: time, path on the site, URL used, local path, size, SHA-256, content type, HTTP status and result (`ok`, `suspect`, `denied`, `http_error`, `failed`).
 - ⏯️ `_download_state.json` remembers what was downloaded and what is left. Stop with Ctrl+C and start again: files already downloaded are marked in the window and skipped, and those left over are preselected.
@@ -294,6 +296,7 @@ leak_capture/
 ├── _selections/               saved groups of files (download mode)
 └── __downloads/               download mode only
     ├── _download_state.json   what was downloaded, what is left
+    ├── _incoming/             files still arriving; emptied at the start of each download run
     ├── _download_manifest.csv one row per file: path, URL, size, SHA-256, result
     ├── _session_....json
     ├── tree/                  layout 1: the folder tree, holding only the chosen files
@@ -321,7 +324,7 @@ A capture run only sees downloads in the default `__downloads` folder; downloads
 
 Remote names are adjusted to what Windows allows: forbidden characters become `_`, reserved names like `CON` get a leading `_`, and very long names are shortened with a hash. When two remote folders would land in the same local folder (`Docs/` and `docs/`), the second gets a `~hash` suffix. The original URL is always in `__page.json`.
 
-Remote names are also stripped of control characters and of the invisible direction marks (U+202E and similar) that can make a file named `invoice` + U+202E + `fdp.exe` look like `invoiceexe.pdf`: they become `_`. This only applies to folders and files saved from version 1.5 on; earlier ones keep their names.
+Remote names are also stripped of control characters and of the invisible direction marks (U+202E and similar) that can make a file named `invoice` + U+202E + `fdp.exe` look like `invoiceexe.pdf`: they become `_`. A folder name that ends in `.{GUID}` (for example `Invoices.{21EC2020-3AEA-1069-A2DD-08002B30309D}`, which Explorer would open as the Control Panel) gets a trailing `_`. This only applies to folders and files saved from version 1.5 on; earlier ones keep their names.
 
 Files that were already in the output folder before the first run are not touched. Since they don't follow the `__page.*` naming, the script does not count them as captured.
 
@@ -365,9 +368,11 @@ A leak site is hostile ground: its pages, file names and headers are written by 
 | Names written to make Excel run a formula | Cells starting with `= + - @`, tab or CR get a leading `'` in every CSV |
 | Names that hide their extension or contain control characters | Direction marks and control characters become `_` in local names; in the console and in `_capture.log` they are shown as escapes (`\x1b`, `\u202e`), so they cannot rewrite the terminal |
 | Reserved Windows names | `CON`, `NUL`, `COM1`, `CONIN$`, `COM¹` and the like get a leading `_` |
+| Files and folders that Explorer acts on just by showing them | Downloaded files with a shell-parsed or executable extension get `.download` appended; folder names ending in `.{GUID}` get a trailing `_` |
+| A malformed link or header meant to break the crawl | Links and `<base href>` values that cannot be parsed are skipped; numbers in headers are read with ASCII digits only. Any other unexpected error on a page marks that page `failed` and the crawl goes on, so one page can never block every resume |
 | Writing outside the output folder | Before any folder is created or written, its real path, with links and junctions resolved, must lie inside the output or download folder; otherwise the page or file is skipped as `unsafe_path`. Folder walks never follow links or junctions. A progress file whose folder names contain `..` or separators is refused |
 | A damaged or edited progress file | `_capture_state.json` and `_download_state.json` are checked when read. If one is unusable the run stops with a message saying which file and what to do, and the file is left as it is |
-| A server that never lets go | `Retry-After` is honoured up to 10 minutes. A directory page over 50 MB is not saved (`too_large`). If free disk space drops below 1 GB, the run saves its progress and stops (exit code 4) |
+| A server that never lets go | `Retry-After` is honoured up to 10 minutes. A directory page over 50 MB is not saved (`too_large`). A download is stopped over 20 GB, after 5 minutes without data or after 6 hours. If free disk space drops below 1 GB, also in the middle of a download, the run saves its progress and stops (exit code 4) |
 | Truncated evidence after a crash | Every page file goes to `.part`, is flushed to disk, renamed without replacing anything, then read back and hashed; a mismatch means the page is captured again. The `__page.json` record is written last, so a record only exists if all its files are complete |
 
 ## Options
@@ -441,7 +446,8 @@ When a proxy is set, Chromium starts with `--host-resolver-rules="MAP * ~NOTFOUN
 - Pages are fetched one at a time. Over Tor, expect a few seconds per page.
 - Download mode only knows the files the capture listed. File sizes are not known before downloading.
 - A download that breaks halfway starts again from zero on the next attempt; very large files over an unstable circuit may need several runs.
-- While Chromium downloads a file, it keeps it in its temporary folder until the transfer ends. Then the file is copied to the download folder.
+- While Chromium downloads a file, it keeps it in `__downloads/_incoming/` until the transfer ends. Then the file is copied to its place and the incoming copy is deleted.
+- The download limits (20 GB, 5 minutes without data, 6 hours, 50 MB for files shown inline) are fixed in the script. Change the constants at its top if a case needs more.
 
 ## License
 
