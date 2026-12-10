@@ -19,6 +19,8 @@
 [Usage](#usage) •
 [Selective download](#selective-download) •
 [Output](#output) •
+[Report](#_reportxml-portable-report-with-integrity-check) •
+[Hardening](#hardening) •
 [Options](#options) •
 [Limits](#limits)
 
@@ -79,6 +81,7 @@ This tool walks the whole directory tree unattended and saves every page as evid
 - **JSON record** per page: URL, UTC and local time, HTTP status, **SHA-256** of every saved file
 - Rebuilds the site's **folder tree** locally
 - **CSV indexes**: one of every page, one of every file listed
+- **XML report** at the end of every run: every saved file hashed again and compared with its record
 - **Never downloads** the leaked files: downloads are switched off in the browser
 - **Resumes** after Ctrl+C, a crash or a dropped Tor circuit, even if the address changed
 
@@ -91,12 +94,13 @@ This tool walks the whole directory tree unattended and saves every page as evid
 - Two layouts: **rebuild the folder tree** or **all files in one folder**
 - Files are **only saved**: never opened, run or extracted, **JavaScript off**
 - **Manifest** with SHA-256 for every file, **resume** where it stopped
+- On Linux and macOS files are saved **readable by you only** and **not executable**
 
 </td>
 </tr>
 </table>
 
-Both modes drive headless Chromium (via [Playwright](https://playwright.dev/python/)) through the SOCKS proxy of Tor Browser or of a `tor` service, check that traffic really leaves via Tor, never resolve names locally and **never overwrite** a file: if a name is taken, the new copy gets a timestamp suffix.
+Both modes drive headless Chromium (via [Playwright](https://playwright.dev/python/)) through the SOCKS proxy of Tor Browser or of a `tor` service, check that traffic really leaves via Tor, never resolve names locally and **never overwrite** a file: if a name is taken, the new copy gets a timestamp suffix. Every file is first written as `.part` and renamed only once it is complete on disk, so a crash never leaves a truncated file that looks finished. See [Hardening](#hardening) for what else protects the analyst's machine.
 
 ## How it works
 
@@ -177,7 +181,7 @@ A window asks what you want to do:
 | **Capture** | The capture options: start URL, output folder, Tor, timeouts and the rest of the [options](#options). |
 | **Download files from a capture** | Only what download mode needs: the output folder of an earlier capture, the current start URL (it can stay empty and be given later), layout, download folder and the Tor settings. Then the [selection window](#selective-download) opens. |
 
-Each form has a Browse button for folders, a Back button and a Start button. The window closes when you press Start, and the log shows in the console. Questions asked during the run (resuming a capture that started from a different path, the `--pause-first` wait) appear as dialog boxes, not in the console. When the run ends, a pop-up says how it went (finished, stopped with work left, stopped by you, Tor unreachable or an error) with the totals and the path of the log; the console then stays open until you press Enter.
+Each form has a Browse button for folders, a Back button and a Start button. The window closes when you press Start, and the log shows in the console. Questions asked during the run (resuming a capture that started from a different path, the `--pause-first` wait) appear as dialog boxes, not in the console. When the run ends, a pop-up says how it went (finished, stopped with work left, stopped by you, Tor unreachable, disk almost full or an error) with the totals, the result of the integrity check and the path of the log; the console then stays open until you press Enter.
 
 > [!TIP]
 > A double-click uses the Python that Windows associates with `.py` files, not the one in `.venv`, so it only works if Playwright is installed there too (`py -m pip install playwright` and `py -m playwright install chromium`). Otherwise activate `.venv` and run the command above.
@@ -194,7 +198,7 @@ If `--url` or `--dest` is missing, the script asks for it in the console.
 
 Either way, it finds Tor on 9150 or 9050, checks through `check.torproject.org` that traffic really leaves via Tor, and starts crawling.
 
-**Resume:** run the same command again. Progress is stored by path relative to the start URL, so a resume also works after the `.onion` address changes, as long as the folder tree is the same.
+**Resume:** run the same command again. Progress is stored by path relative to the start URL, so a resume also works after the `.onion` address changes, as long as the folder tree is the same. A page that was fully saved just before a crash, but not yet marked as done, is recognised from its `__page.json` (after checking the hashes of its files) and not captured a second time. Files left half-written by the crash are listed in the log and in `_report.xml`, never deleted.
 
 > [!TIP]
 > If the site puts a queue page or a captcha in front of the listing, use `--pause-first`. The browser opens visibly on the start page, you get through it yourself, press Enter, and the crawl continues with that session's cookies. The script does not try to solve or skip these pages.
@@ -255,7 +259,7 @@ python ransomware_leak_site_snapshot.py --download --dest "D:\cases\acme\leak_ca
 
 - 🧅 Downloads go through the same Tor proxy, with the same checks, as the capture.
 - 🚫 In the browser, JavaScript is off and nothing but the requested file is loaded, so a file shown in the tab (text, HTML, images) cannot run code or pull in anything else.
-- 🔒 Files are only written to disk: never opened, run or extracted. On Windows each file gets the "downloaded from the internet" mark, so opening it shows a warning.
+- 🔒 Files are only written to disk: never opened, run or extracted. On Windows each file gets the "downloaded from the internet" mark, so opening it shows a warning. On Linux and macOS each file is saved with mode `0600` (read and write for you, nothing for other users, no execute bit) and the download folders with `0700`. You can still open, copy or move the files as usual, for example into an analysis VM; to run a script or binary there, `chmod +x` it on purpose.
 - 💾 A file is written as `.part` and renamed when complete. Nothing is ever overwritten: a second copy gets a timestamp suffix.
 - ⚠️ If the server returns an HTML page where a file was expected (an error page served with status 200), nothing is saved and the file is marked `suspect`.
 - 🧾 `_download_manifest.csv` gets a row for every file: time, path on the site, URL used, local path, size, SHA-256, content type, HTTP status and result (`ok`, `suspect`, `denied`, `http_error`, `failed`).
@@ -273,6 +277,7 @@ leak_capture/
 │                              if missing at start, it is rebuilt from the __page.json files already saved
 ├── _tree.csv                  the whole site in one table: every folder and file, with status (see below)
 ├── _records_cache.json        copy of the __page.json fields the tool reads, so a resume does not re-read them all
+├── _report.xml                portable report: sessions, folders, files, hashes re-checked, leftovers (see below)
 ├── _capture.log
 ├── _session_20261209T101500Z.json   start time, Tor exit IP, browser version, operator
 ├── __page.png                 the start page
@@ -301,6 +306,9 @@ leak_capture/
 
 One row per folder and per file, in tree order: each folder comes first, then its files, then its subfolders, so filtering on `parent` or on the start of `path` in Excel gives the content of a folder. It is rebuilt from scratch at the start and at the end of every capture or download run (also after Ctrl+C, a Tor outage or an error), from the `__page.json` files, `_capture_state.json` and `__downloads/_download_state.json`. So it is always aligned with them: if it is missing, old or edited by hand it is simply written again, and captures started before it existed get one at their next run. Opening the download window and closing it rebuilds it offline, without Tor. The console shows `Updating _tree.csv ...` while it works and then how long it took. To make this fast on large captures, the useful fields of every `__page.json` are kept in `_records_cache.json` with the file's size and modification time: only new or changed records are read from disk, the others come from the cache. The cache is only a shortcut: the folder tree is still walked every time, and deleting it (or a damaged copy) only means everything is read again once. The `__page.json` files stay the evidence. If it is open in Excel when a run tries to rewrite it, the run carries on and logs a warning; close it and it is rewritten at the next start or end of a run.
 
+> [!NOTE]
+> Names, link texts and titles come from the site. In every CSV the tool writes, a cell that starts with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so Excel shows it as text instead of running it as a formula. A file called `=cmd|' /C calc'!A0.pdf` appears as `'=cmd|' /C calc'!A0.pdf`.
+
 | Column | Content |
 | --- | --- |
 | `type` | `folder` or `file` |
@@ -313,7 +321,54 @@ A capture run only sees downloads in the default `__downloads` folder; downloads
 
 Remote names are adjusted to what Windows allows: forbidden characters become `_`, reserved names like `CON` get a leading `_`, and very long names are shortened with a hash. When two remote folders would land in the same local folder (`Docs/` and `docs/`), the second gets a `~hash` suffix. The original URL is always in `__page.json`.
 
+Remote names are also stripped of control characters and of the invisible direction marks (U+202E and similar) that can make a file named `invoice` + U+202E + `fdp.exe` look like `invoiceexe.pdf`: they become `_`. This only applies to folders and files saved from version 1.5 on; earlier ones keep their names.
+
 Files that were already in the output folder before the first run are not touched. Since they don't follow the `__page.*` naming, the script does not count them as captured.
+
+### `_report.xml`: portable report with integrity check
+
+Rebuilt from scratch at the end of every capture and download run (also after Ctrl+C, a Tor outage or a full disk), and when the download window is closed without downloading. It is plain UTF-8 XML with no DTD or stylesheet, so it opens in a browser, in Excel (*Data > From XML*) or in any other tool, and can travel with the case file.
+
+To build it, the tool hashes **every** saved file again and compares the result with the SHA-256 written when the file was saved. There is no cache for this on purpose, so on a large capture it takes a while; the console shows how long. The report is derived data, not evidence: delete it and it comes back at the next run.
+
+| Element | Content |
+| --- | --- |
+| `capture` | output folder, start URL, scope, download folder |
+| `sessions/session` | one per `_session_*.json`: mode, start time, Tor check result and exit IP, browser, operator host and user |
+| `summary` | number of folders by status, files listed and downloaded, and the totals of every integrity result |
+| `folders/folder` | same fields as the folder rows of `_tree.csv`; inside, one `record` per `__page.json` of that folder, and inside that one `artifact` per saved file |
+| `files/file` | every file the listings showed; inside, one `download` per copy downloaded |
+| `incomplete/item` | files left by interrupted runs, with the reason (see below). They are only listed, never deleted |
+
+Each `artifact` and `download` has `path`, `sha256_recorded`, `sha256_now`, `size` and `integrity`:
+
+| `integrity` | Meaning |
+| --- | --- |
+| `verified` | the file hashes to the value recorded when it was saved |
+| `modified` | the file is there but its hash is different |
+| `missing` | the file is not there |
+| `unrecorded` | no hash was recorded for it, so it cannot be checked |
+| `link`, `invalid_path` | not checked: the file is a link, or its recorded path is not a plain path inside the folder |
+
+`incomplete` lists `.part` and `.tmp` files of the tool, `__page.png`/`.html` files that no `__page.json` names (the save stopped before the record was written), page records that cannot be read, and files in the download folder that `_download_state.json` does not know (the run stopped before saving its state).
+
+> [!IMPORTANT]
+> A `verified` result means the file has not changed since the tool hashed it. It says nothing about whether the site showed the same thing to everyone, and the report itself is not signed: anyone who can write to the folder can also rewrite the records and the report. If that matters, copy the hashes you rely on somewhere outside the folder (a ticket, an email, the case notes) when the capture ends.
+
+## Hardening
+
+A leak site is hostile ground: its pages, file names and headers are written by the people who published the data. On top of [Tor and leaks](#tor-and-leaks) and of how [downloaded files are handled](#how-downloaded-files-are-handled), the tool does the following.
+
+| Risk | What the tool does |
+| --- | --- |
+| A page's JavaScript calls services on your machine or network (`127.0.0.1`, `192.168.x.x`, the Tor control port) | Loopback traffic is sent through Tor, which refuses it. In capture mode every request the page makes to a loopback, private or link-local address, to `localhost` or to a scheme other than http(s), data and blob is blocked and logged. Service workers are blocked and no browser permission is granted |
+| Names written to make Excel run a formula | Cells starting with `= + - @`, tab or CR get a leading `'` in every CSV |
+| Names that hide their extension or contain control characters | Direction marks and control characters become `_` in local names; in the console and in `_capture.log` they are shown as escapes (`\x1b`, `\u202e`), so they cannot rewrite the terminal |
+| Reserved Windows names | `CON`, `NUL`, `COM1`, `CONIN$`, `COM¹` and the like get a leading `_` |
+| Writing outside the output folder | Before any folder is created or written, its real path, with links and junctions resolved, must lie inside the output or download folder; otherwise the page or file is skipped as `unsafe_path`. Folder walks never follow links or junctions. A progress file whose folder names contain `..` or separators is refused |
+| A damaged or edited progress file | `_capture_state.json` and `_download_state.json` are checked when read. If one is unusable the run stops with a message saying which file and what to do, and the file is left as it is |
+| A server that never lets go | `Retry-After` is honoured up to 10 minutes. A directory page over 50 MB is not saved (`too_large`). If free disk space drops below 1 GB, the run saves its progress and stops (exit code 4) |
+| Truncated evidence after a crash | Every page file goes to `.part`, is flushed to disk, renamed without replacing anything, then read back and hashed; a mismatch means the page is captured again. The `__page.json` record is written last, so a record only exists if all its files are complete |
 
 ## Options
 
@@ -379,7 +434,10 @@ When a proxy is set, Chromium starts with `--host-resolver-rules="MAP * ~NOTFOUN
 
 - Folders are found through `<a href>` links ending in `/`, the way Apache and nginx index pages and most leak site file browsers work. Sites that move between folders only with JavaScript buttons, or with query parameters (`?path=...`), are not covered. Query strings are dropped on purpose, otherwise sort links like `?C=N;O=D` would produce duplicate pages.
 - Full-page screenshots of very long listings can hit Chromium's size limit. When that happens the script falls back to the visible area and notes it in the JSON.
-- A page interrupted halfway through saving is captured again on resume. The second copy gets a timestamp suffix next to the first.
+- A page interrupted halfway through saving is captured again on resume, and the files of the interrupted attempt stay where they are, listed in `_report.xml`. A page whose save finished but whose progress was not yet stored is not captured again.
+- Directory pages over 50 MB are not saved. Very large pages usually hit `--timeout` before that and are marked failed.
+- The run stops when less than 1 GB is free on the disk of the output or download folder.
+- If a download run stops after a file is saved but before its state is stored, the next run downloads that file again with a timestamp suffix. The first copy shows up in `_report.xml` under `incomplete`.
 - Pages are fetched one at a time. Over Tor, expect a few seconds per page.
 - Download mode only knows the files the capture listed. File sizes are not known before downloading.
 - A download that breaks halfway starts again from zero on the next attempt; very large files over an unstable circuit may need several runs.
