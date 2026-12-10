@@ -489,7 +489,9 @@ def iter_page_records(dest: Path, stats: dict | None = None):
         old = {}
     new: dict[str, dict] = {}
     counts = {"cached": 0, "read": 0, "skipped": 0, "listed": 0, "noted": 0}
-    last_note = time.monotonic()
+    last_note = last_save = time.monotonic()
+    # Records of the cache with no sizes and dates yet: about how many saved pages are read again below.
+    to_list = sum(1 for hit in old.values() if isinstance(hit, dict) and "listing" not in hit and "error" not in hit)
     stack = [""]
     while stack:
         local = stack.pop()
@@ -548,6 +550,18 @@ def iter_page_records(dest: Path, stats: dict | None = None):
                 counts["noted"] += 1
                 if sig:
                     new[key] = hit
+                if listing is not None and time.monotonic() - last_note > 10:
+                    last_note = time.monotonic()
+                    log.info("  ... reading sizes and dates from saved pages: %d %s", counts["listed"],
+                             f"of {to_list}" if counts["listed"] <= to_list else "so far")
+                if time.monotonic() - last_save > 60:
+                    # Every minute, so that an interrupted first pass does not start again from zero.
+                    # Entries not reached yet keep what the cache had.
+                    last_save = time.monotonic()
+                    try:
+                        write_json_atomic(cache_path, {"version": 1, "records": {**old, **new}})
+                    except OSError as exc:
+                        log.debug("Could not save %s: %s", RECORDS_CACHE, exc)
             yield local, entry.name, {**hit["meta"], "_listing": hit["listing"]}
         stack.extend(reversed(subdirs))
     noted = counts.pop("noted")
