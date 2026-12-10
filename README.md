@@ -2,7 +2,7 @@
 
 # ransomware-leak-site-snapshot
 
-**Document what a ransomware group publishes about your client: every page, timestamped and hashed, over Tor.**
+**Document what a ransomware group publishes about your customer: every page, timestamped and hashed, over Tor.**
 **Download only the files you choose, later, from whatever address the site has moved to.**
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -59,7 +59,7 @@ If you are unsure whether you may use the tool in a given case, ask a lawyer bef
 
 ## Why
 
-When a client's data turns up on a ransomware group's leak site, someone has to record what is published, where and when. Leak sites are slow, change address often, and can hold hundreds of folders. Clicking through them in Tor Browser and saving each page by hand takes days and leaves gaps.
+When a customers's data turns up on a ransomware group's leak site, someone has to record what is published, where and when. Leak sites are slow, change address often, and can hold hundreds of folders. Clicking through them in Tor Browser and saving each page by hand takes days and leaves gaps.
 
 This tool walks the whole directory tree unattended and saves every page as evidence. Afterwards, if you are authorised to, it lets you pick specific files to download, even after the site has moved to a new `.onion` address.
 
