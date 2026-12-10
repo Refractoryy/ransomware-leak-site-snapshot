@@ -65,7 +65,7 @@ try:
 except ImportError:  # some minimal Linux Pythons ship without Tk; the menu is then skipped
     tk = None
 
-__version__ = "1.5"
+__version__ = "1.8"
 
 # Names of the files written in each folder. The "__" prefix keeps them apart
 # from screenshots already there and from directory names on the remote site.
@@ -80,7 +80,7 @@ FILE_LIST = "_file_list.csv"    # one row per file seen in a listing (never down
 LOG_FILE = "_capture.log"
 TREE_FILE = "_tree.csv"         # every folder and file in one table, rebuilt at the start and end of each run
 RECORDS_CACHE = "_records_cache.json"   # copy of the page records' useful fields, so they are not all re-read each run
-REPORT_FILE = "_report.xml"     # portable report with integrity check, rebuilt at the end of each run
+REPORT_FILE = "_report.xml"     # portable report with integrity check, rebuilt on request (question, --report)
 # Fields of a page record that the file list, the download window and _tree.csv use.
 RECORD_FIELDS = ("url", "relative_path", "captured_utc", "http_status", "saved_files", "subfolders",
                  "files_listed_not_downloaded")
@@ -88,11 +88,13 @@ RECORD_FIELDS = ("url", "relative_path", "captured_utc", "http_status", "saved_f
 INDEX_HEADER = ["timestamp_utc", "url", "relative_path", "http_status", "local_folder",
                 "screenshot", "screenshot_sha256", "html", "html_sha256", "metadata",
                 "subfolder_count", "file_count"]
-FILE_LIST_HEADER = ["timestamp_utc", "remote_folder", "local_folder", "file_name", "url", "link_text"]
+FILE_LIST_HEADER = ["timestamp_utc", "remote_folder", "local_folder", "file_name", "url", "link_text",
+                    "listed_size", "size_bytes", "listed_date"]
 TREE_HEADER = ["type", "path", "parent", "name", "depth", "status", "reason", "url", "local_folder",
                "http_status", "captured_utc", "subfolder_count", "file_count", "screenshot",
                "screenshot_sha256", "html_sha256", "download", "download_path", "download_size",
-               "download_sha256", "download_utc"]
+               "download_sha256", "download_utc", "listed_size", "size_bytes", "listed_date",
+               "listed_date_iso", "files_below", "files_below_with_size"]
 
 # Selective download (--download). Files are only saved, never opened.
 DOWNLOAD_DIR = "__downloads"                 # default download root, inside the output folder
@@ -139,7 +141,7 @@ log = logging.getLogger("ransomware_leak_site_snapshot")
 # run then appear as dialog boxes instead of in the console.
 GUI_PROMPTS = False
 # Filled at the end of a capture or download, shown in the closing pop-up.
-RUN_SUMMARY: dict = {"lines": [], "complete": False, "tree": "", "report": ""}
+RUN_SUMMARY: dict = {"lines": [], "complete": False, "tree": "", "report": "", "changes": ""}
 
 
 def _dialog(show):
@@ -160,7 +162,15 @@ def ask_yes_no(title: str, question: str) -> bool:
         answer = _dialog(lambda root: messagebox.askyesno(title, question, default="no", parent=root))
         log.info("  Answer: %s", "yes" if answer else "no")
         return answer
-    return input(f"{question} [y/N] ").strip().lower() == "y"
+    try:
+        return input(f"{question} [y/N] ").strip().lower() == "y"
+    except EOFError:      # no console to answer from (input redirected or closed): the default, No
+        log.info("%s No console input: taken as no.", question)
+        return False
+
+
+REHASH_QUESTION = ("At the end of this run, re-hash every saved file and rebuild _report.xml? On a large capture "
+                   "this can take a long time. You can also do it later, offline, with --report.")
 
 
 def wait_for_user(title: str, message: str) -> None:
@@ -429,13 +439,15 @@ def write_json_atomic(path: Path, data: dict) -> None:
     replace_with_retry(tmp, long_path(path))
 
 
-def file_sha256(path: str) -> tuple[int, str]:
-    """Size and hex SHA-256 of a file, read in chunks."""
+def file_sha256(path: str, progress=None) -> tuple[int, str]:
+    """Size and hex SHA-256 of a file, read in chunks. progress(bytes), if given, is called after each chunk."""
     digest, size = hashlib.sha256(), 0
     with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
             size += len(chunk)
+            if progress:
+                progress(len(chunk))
     return size, digest.hexdigest()
 
 
@@ -476,7 +488,7 @@ def iter_page_records(dest: Path, stats: dict | None = None):
     except (OSError, ValueError, AttributeError):
         old = {}
     new: dict[str, dict] = {}
-    counts = {"cached": 0, "read": 0, "skipped": 0}
+    counts = {"cached": 0, "read": 0, "skipped": 0, "listed": 0, "noted": 0}
     last_note = time.monotonic()
     stack = [""]
     while stack:
@@ -529,15 +541,75 @@ def iter_page_records(dest: Path, stats: dict | None = None):
                 counts["skipped"] += 1
                 log.warning("Skipped %s/%s (%s)", local or ".", entry.name, hit["error"])
                 continue
-            yield local, entry.name, hit["meta"]
+            if "listing" not in hit:     # records from before 1.6, or a cache written by an earlier version
+                listing = saved_listing(folder, hit["meta"])
+                hit["listing"] = listing or {}
+                counts["listed"] += listing is not None
+                counts["noted"] += 1
+                if sig:
+                    new[key] = hit
+            yield local, entry.name, {**hit["meta"], "_listing": hit["listing"]}
         stack.extend(reversed(subdirs))
+    noted = counts.pop("noted")
     if stats is not None:
         stats.update(counts)
-    if counts["read"] or len(new) != len(old):
+    if counts["listed"]:
+        log.info("  Sizes and dates of listed files read from %d saved pages (once: they are kept in %s).",
+                 counts["listed"], RECORDS_CACHE)
+    if counts["read"] or noted or len(new) != len(old):
         try:
             write_json_atomic(cache_path, {"version": 1, "records": new})
         except OSError as exc:
             log.debug("Could not save %s: %s", RECORDS_CACHE, exc)
+
+
+def saved_listing(folder: str, meta: dict) -> dict | None:
+    """Size and date of each listed file, read again from the page as it was saved.
+
+    For page records written before the tool kept size and date (before 1.6).
+    The saved page is used only if its SHA-256 still matches the one in the record,
+    so the figures come from the evidence and nothing else. Returns None when the
+    record already has them (nothing is read), {} when no saved page can be trusted.
+    """
+    items = meta.get("files_listed_not_downloaded") or []
+    if not items or all(isinstance(i, dict) and "listed_size" in i for i in items):
+        return None
+    saved = meta.get("saved_files") or {}
+    for role in ("rendered_dom", "html"):      # the DOM is what the links were taken from
+        entry = saved.get(role)
+        if not isinstance(entry, dict) or not entry.get("sha256") or not valid_segment(str(entry.get("name") or "")):
+            continue
+        path = os.path.join(folder, str(entry["name"]))
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(MAX_PAGE_BYTES + 1)
+        except OSError:
+            continue
+        if sha256(data) != entry["sha256"]:
+            log.warning("  %s does not match the hash in its record: sizes and dates not read from it",
+                        printable(path))
+            continue
+        try:
+            return listing_details(data.decode("utf-8", "replace"), str(meta.get("url") or ""))
+        except Exception as exc:  # pylint: disable=broad-exception-caught  # a page the site wrote must not stop the run
+            log.warning("  Could not read sizes and dates from %s (%s)", printable(path), exc)
+            return {}
+    return {}
+
+
+def item_listing(item: dict, meta: dict) -> list:
+    """[size as shown, bytes or None, date as shown, ISO date] of a listed file.
+
+    Taken from its page record, or, for records written before 1.6, from the
+    saved page (the "_listing" that iter_page_records() adds).
+    """
+    if "listed_size" in item:
+        found = [item.get("listed_size"), item.get("size_bytes"), item.get("listed_date"), item.get("listed_date_iso")]
+    else:
+        found = (meta.get("_listing") or {}).get(str(item.get("url") or "")) or []
+    found = (list(found) + ["", None, "", ""])[:4]
+    size = found[1] if isinstance(found[1], int) and not isinstance(found[1], bool) and found[1] >= 0 else None
+    return [str(found[0] or ""), size, str(found[2] or ""), str(found[3] or "")]
 
 
 def write_new(folder: Path, name: str, data: bytes, stamp: str) -> str:
@@ -633,29 +705,210 @@ class Scope:
 
 
 class LinkParser(HTMLParser):
-    """Collects every <a href> with its text, and the <base href> if the page sets one."""
+    """Collects every <a href> with its text and the text around it, and the <base href> if the page sets one.
+
+    The text around a link is where directory listings put a file's size and date:
+    the rest of the table row or list item holding the link, or, outside a row or
+    in a row with several different links, the text after the link up to the next one.
+    """
+
+    _ROWS = ("tr", "li")
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.base: str | None = None
-        self.links: list[list[str]] = []
+        self.links: list[list[str]] = []    # [href, link text, text around it]
         self._in_anchor = False
+        self._after_link = False            # text now follows the last link
+        self._rows: list[list] = []         # open rows: [tag, index of their first link, their text]
+        self._skip = 0                      # inside <script> or <style>
+
+    def _close_row(self) -> None:
+        _tag, first, text = self._rows.pop()
+        if len({link[0] for link in self.links[first:]}) == 1 and text.strip():
+            self.links[first][2] = text     # one link in the row: the whole row describes it
+        self._after_link = False
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
         if tag == "base" and attributes.get("href") and self.base is None:
             self.base = attributes["href"]
         elif tag == "a" and attributes.get("href"):
-            self.links.append([attributes["href"], ""])
+            self.links.append([attributes["href"], "", ""])
             self._in_anchor = True
+            self._after_link = False
+        elif tag in self._ROWS:
+            if self._rows and self._rows[-1][0] == tag:     # <tr> and <li> may be left unclosed
+                self._close_row()
+            self._rows.append([tag, len(self.links), ""])
+            self._after_link = False
+        elif tag in ("script", "style"):
+            self._skip += 1
 
     def handle_endtag(self, tag):
         if tag == "a":
-            self._in_anchor = False
+            if self._in_anchor:
+                self._in_anchor = False
+                self._after_link = True
+        elif tag in self._ROWS and any(row[0] == tag for row in self._rows):
+            while self._rows[-1][0] != tag:
+                self._close_row()
+            self._close_row()
+        elif tag in ("script", "style") and self._skip:
+            self._skip -= 1
 
     def handle_data(self, data):
+        if self._skip:
+            return
         if self._in_anchor and self.links:
             self.links[-1][1] += data
+            return
+        data = " " + data     # text from separate cells or tags must not run together ("08:01:33" "2.1G")
+        if self._rows and len(self._rows[-1][2]) < 2000:
+            self._rows[-1][2] += data
+        if self._after_link and self.links and len(self.links[-1][2]) < 400:
+            self.links[-1][2] += data
+
+    def close(self):
+        super().close()
+        while self._rows:
+            self._close_row()
+
+
+def page_links(html: str, page_url: str):
+    """Yield (href, absolute URL or None, link text, text around it) for every usable link of a page.
+
+    Links are resolved against the page's <base href> when it has a usable one.
+    The URL is None when the link cannot be parsed: a site must not be able to stop the crawl with it.
+    """
+    parser = LinkParser()
+    parser.feed(html)
+    parser.close()
+    base = page_url
+    if parser.base:
+        try:
+            base = urljoin(page_url, parser.base)
+        except ValueError:     # e.g. <base href="http://[x/">
+            log.debug("    malformed <base href>, ignored: %s", parser.base[:200])
+    for href, text, around in parser.links:
+        href = href.strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "data:", "tel:")):
+            continue
+        try:
+            target = normalize(urljoin(base, href))
+        except ValueError:
+            target = None
+        yield href, target, text, around
+
+
+# Dates as directory listings show them. Each pattern comes with the order of its groups;
+# None means day and month cannot be told apart (03/04/2024), so only the text is kept.
+_MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun",
+                                        "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+_TIME = r"(?:[ T,]\s*(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AaPp])[Mm]\b)?)?"
+# Only real month names: "Version 2 2024" is not a date.
+_MONTH = (r"(?i:(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|"
+          r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?))")
+_DATE_PATTERNS = [
+    (re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})" + _TIME + r"(?!\d)"), "ymd"),
+    (re.compile(r"(?<!\d)(\d{1,2})-" + _MONTH + r"-(\d{4})" + _TIME + r"(?!\d)"), "dmy"),
+    (re.compile(r"(?<!\d)(\d{4})-" + _MONTH + r"-(\d{1,2})" + _TIME + r"(?!\d)"), "ymd"),
+    (re.compile(r"(?<!\d)\d{1,2}[/.]\d{1,2}[/.]\d{2,4}(?:,?\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AaPp][Mm])?)?"), None),
+    (re.compile(r"(?<!\d)(\d{1,2})\s+" + _MONTH + r"\.?\s+(\d{4})" + _TIME + r"(?!\d)"), "dmy"),
+    (re.compile(r"\b" + _MONTH + r"\.?\s+(\d{1,2}),?\s+(\d{4})" + _TIME + r"(?!\d)"), "mdy"),
+]
+# A size with its unit. The number may use , or . for decimals or thousands.
+_SIZE_RE = re.compile(r"(?<![\w.,])(\d{1,3}(?:[,.']\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)\s?"
+                      r"(bytes?|[KMGTP]i?B|[KMGTP]|B)(?!\w)", re.IGNORECASE)
+_BARE_NUMBER_RE = re.compile(r"(?<![\w.,:/-])(\d{1,15})(?![\w.,:/])")
+
+
+def _iso_date(match: re.Match, order: str) -> str:
+    """ISO form of a matched date, or "" if it is not a real date. No time zone: the site does not say."""
+    first, second, third, hour, minute, sec, half = match.groups()
+    year, month, day = {"ymd": (first, second, third), "dmy": (third, second, first),
+                        "mdy": (third, first, second)}[order]
+    if not month.isdigit():
+        month = _MONTHS.get(month[:3].lower())
+    try:
+        hour_24 = int(hour or 0)
+        if half and 1 <= hour_24 <= 12:
+            hour_24 = hour_24 % 12 + (12 if half.lower() == "p" else 0)
+        when = dt.datetime(int(year), int(month), int(day), hour_24, int(minute or 0), int(sec or 0))
+    except (TypeError, ValueError):
+        return ""
+    if hour is None:
+        return when.strftime("%Y-%m-%d")
+    return when.strftime("%Y-%m-%d %H:%M:%S" if sec else "%Y-%m-%d %H:%M")
+
+
+def _listed_number(text: str, whole: bool) -> float:
+    """A number as listings write it: "1.2", "1,2", "1,234,567", "1.536,5", "1'024".
+
+    A byte count is whole, so every separator in it is a thousands separator, and so is
+    an apostrophe. One kind of separator repeated, or once with exactly three digits after
+    it ("1,234 KB", as Windows shows sizes), groups thousands. Otherwise the last
+    separator is the decimal point.
+    """
+    if whole:
+        return float(re.sub(r"[,.']", "", text))
+    text = text.replace("'", "")
+    seps = [c for c in text if c in ",."]
+    if not seps:
+        return float(text)
+    last = max(text.rfind(","), text.rfind("."))
+    if len(set(seps)) == 1 and (len(seps) > 1 or len(text) - last - 1 == 3):
+        return float(re.sub(r"[,.]", "", text))
+    return float(re.sub(r"[,.]", "", text[:last]) + "." + text[last + 1:])
+
+
+def listed_size_date(text: str) -> list:
+    """Size and date that a directory listing shows next to a file.
+
+    Returns [size as shown, size in bytes or None, date as shown, ISO date or ""].
+    K, M, G and T are read as powers of 1024, as Apache and nginx use them; a site
+    that means powers of 1000 makes the byte count about 2-10% too high. A plain
+    number counts as bytes only when a date was found too (nginx with exact sizes).
+    """
+    text = " ".join(text.split())[:400]
+    date_text, date_iso, rest = "", "", text
+    for regex, order in _DATE_PATTERNS:
+        match = regex.search(text)
+        if match:
+            date_text = match.group(0).strip(" ,")
+            date_iso = _iso_date(match, order) if order else ""
+            rest = text[:match.start()] + " " + text[match.end():]
+            break
+    match = _SIZE_RE.search(rest)
+    if match:
+        unit = match.group(2).lower()
+        power = "kmgtp".index(unit[0]) + 1 if unit[0] in "kmgtp" else 0
+        return [match.group(0), int(_listed_number(match.group(1), power == 0) * 1024 ** power), date_text, date_iso]
+    bare = _BARE_NUMBER_RE.findall(rest) if date_text else []
+    if bare:
+        return [bare[-1], int(bare[-1]), date_text, date_iso]
+    return ["", None, date_text, date_iso]
+
+
+def listing_details(html: str, page_url: str) -> dict[str, list]:
+    """listed_size_date() for every link of a saved page that shows a size or a date, keyed by URL."""
+    found: dict[str, list] = {}
+    for _href, target, _text, around in page_links(html, page_url):
+        if target and target not in found:
+            details = listed_size_date(around)
+            if details[0] or details[2]:
+                found[target] = details
+    return found
+
+
+def human_size(size: int) -> str:
+    """Bytes as a short figure in powers of 1024: 512 bytes, 1.5 KB, 340.2 GB."""
+    value = float(size)
+    for unit in ("bytes", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{size} bytes" if unit == "bytes" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} bytes"     # not reached
 
 
 # --------------------------------------------------------------------------- #
@@ -714,6 +967,7 @@ class State:  # pylint: disable=too-many-instance-attributes
         self.queue: deque[str] = deque()
         self._queued: set[str] = set()
         self.updated: str | None = None     # when the file was last saved, as read at load time
+        self.rounds: list[dict] = []        # recaptures: {"started_utc", "completed_utc"}
 
     @classmethod
     def load(cls, path: Path) -> "State":
@@ -740,15 +994,36 @@ class State:  # pylint: disable=too-many-instance-attributes
             queue = data.get("queue", [])
             if not isinstance(queue, list) or not all(isinstance(rel, str) for rel in queue):
                 raise ValueError("'queue' is not a list of paths")
+            rounds = data.get("rounds", [])
+            if not isinstance(rounds, list) or not all(
+                    isinstance(r, dict) and isinstance(r.get("started_utc"), str) for r in rounds):
+                raise ValueError("'rounds' is not a list of recaptures")
+            state.rounds = rounds
         except ValueError as exc:
             raise StateError(path, str(exc)) from None
         for rel in queue:
             state.enqueue(rel)
         return state
 
+    def round_start(self) -> str | None:
+        """Start time of the recapture in progress, or None if there is none."""
+        last = self.rounds[-1] if self.rounds else None
+        return last["started_utc"] if last and not last.get("completed_utc") else None
+
+    def current(self, table: dict, rel: str) -> bool:
+        """True if `rel` is in `table` (captured or skipped) and, during a recapture, got there in this recapture."""
+        entry = table.get(rel)
+        start = self.round_start()
+        return entry is not None and (start is None or str(entry.get("timestamp_utc") or "") >= start)
+
+    def done(self, rel: str) -> bool:
+        """True if a page needs no visit: captured or skipped (in this recapture, if one is running), and not
+        failed since. A page captured before that failed in a later recapture is retried like any failed page."""
+        return (self.current(self.captured, rel) or self.current(self.skipped, rel)) and rel not in self.failed
+
     def enqueue(self, rel: str) -> bool:
-        """Queue a page unless it was already captured or skipped."""
-        if rel in self.captured or rel in self.skipped or rel in self._queued:
+        """Queue a page unless it needs no visit or is queued already."""
+        if self.done(rel) or rel in self._queued:
             return False
         self.queue.append(rel)
         self._queued.add(rel)
@@ -771,6 +1046,7 @@ class State:  # pylint: disable=too-many-instance-attributes
             "failed": self.failed,
             "folders": self.folders,
             "queue": list(self.queue),
+            "rounds": self.rounds,
         })
         log.debug("  State saved: %d captured, %d queued", len(self.captured), len(self.queue))
 
@@ -792,6 +1068,10 @@ class TorUnavailable(Exception):
 
 class DiskFull(Exception):
     """Free disk space fell below MIN_FREE_BYTES."""
+
+
+class SessionExpired(Exception):
+    """With --pause-first, the site answers with HTML pages instead of files: the captcha has to be solved again."""
 
 
 def retry_after_seconds(value: str) -> float | None:
@@ -836,6 +1116,7 @@ class Config:  # pylint: disable=too-many-instance-attributes  # one field per C
     retry_failed: bool
     check_tor: bool
     tor_wait_max: int
+    recapture: bool = False
 
 
 # --------------------------------------------------------------------------- #
@@ -858,12 +1139,14 @@ class BrowserSession:  # pylint: disable=too-many-instance-attributes
         self.context = None
         self.page = None
         self.storage = None   # cookies and local storage, carried over a restart
+        self.headless = not cfg.headed   # download mode with --pause-first: no window once the captcha is passed
+        self.user_agent: str | None = None   # kept from the window the captcha was solved in, see download mode
         self.seen_downloads: list = []
         self.nav_responses: list = []
 
     def start(self) -> None:
         """Launch Chromium and open one tab."""
-        options = {"headless": not self.cfg.headed}
+        options = {"headless": self.headless}
         if self.downloads_path:
             # On the disk of the download folder, where the free space is watched, not in the system temp folder.
             options["downloads_path"] = str(self.downloads_path)
@@ -890,6 +1173,8 @@ class BrowserSession:  # pylint: disable=too-many-instance-attributes
         }
         if self.storage:
             context_options["storage_state"] = self.storage
+        if self.user_agent:
+            context_options["user_agent"] = self.user_agent
         self.context = self.browser.new_context(**context_options)
         self.context.set_default_timeout(self.cfg.timeout * 1000)
         self.page = self.context.new_page()
@@ -1023,6 +1308,7 @@ class Archiver:
         self.session: BrowserSession | None = None
         self.counts: dict[str, int] = {}
         self.unsaved_records: dict[str, tuple[str, str, dict]] = {}
+        self.rehash = False                 # asked at the start of the run: rebuild _report.xml at the end
 
     # ---- Tor ----
     def tor_up(self) -> bool:
@@ -1092,24 +1378,17 @@ class Archiver:
 
     # ---- links ----
     def classify_links(self, html: str, page_url: str):
-        """Split the page's links into in-scope directories, in-scope files and a count of the rest."""
-        parser = LinkParser()
-        parser.feed(html)
-        base = page_url
-        if parser.base:
-            try:
-                base = urljoin(page_url, parser.base)
-            except ValueError:     # e.g. <base href="http://[x/">: the site cannot stop the crawl with it
-                log.debug("    malformed <base href>, ignored: %s", parser.base[:200])
+        """Split the page's links into in-scope directories, in-scope files and a count of the rest.
+
+        Each file keeps the size and date the listing shows next to it, as text and parsed.
+        """
         subdirs, files, external, seen = [], [], 0, set()
-        for href, text in parser.links:
-            href = href.strip()
-            if not href or href.startswith(("#", "javascript:", "mailto:", "data:", "tel:")):
-                continue
+        for href, target, text, around in page_links(html, page_url):
             try:
-                target = normalize(urljoin(base, href))
-                rel = self.scope.relative(target)
-            except ValueError:     # a malformed link is skipped, not allowed to stop the page
+                rel = self.scope.relative(target) if target else None
+            except ValueError:
+                target = None
+            if target is None:     # a malformed link is skipped, not allowed to stop the page
                 log.debug("    malformed link, ignored: %s", href[:200])
                 external += 1
                 continue
@@ -1125,9 +1404,11 @@ class Archiver:
                 log.debug("    folder: %s", target)
                 subdirs.append(rel)
             else:
-                log.debug("    file (listed only): %s", target)
-                files.append({"name": unquote(last), "url": target,
-                              "link_text": " ".join(text.split())[:300]})
+                listed = listed_size_date(around)
+                log.debug("    file (listed only): %s  [%s | %s]", target, listed[0] or "no size",
+                          listed[2] or "no date")
+                files.append({"name": unquote(last), "url": target, "link_text": " ".join(text.split())[:300],
+                              **dict(zip(("listed_size", "size_bytes", "listed_date", "listed_date_iso"), listed))})
         return subdirs, files, external
 
     # ---- one page ----
@@ -1182,7 +1463,7 @@ class Archiver:
         final_rel = self.scope.relative(normalize(final_url))
         if final_rel is None:
             return Outcome("out_of_scope", f"redirected to {final_url}")
-        if final_rel != rel and final_rel in self.state.captured:
+        if final_rel != rel and self.state.current(self.state.captured, final_rel):
             return Outcome("duplicate", f"redirected to a page already captured: {final_rel}", rel=final_rel)
         content_type = resp.headers.get("content-type", "")
         if content_type and "html" not in content_type.lower():
@@ -1274,7 +1555,8 @@ class Archiver:
             names["png"], hashes["png"], names["html"], hashes["html"], meta_name,
             len(snap["subdirs"]), len(snap["files"])]])
         append_csv(long_path(self.cfg.dest / FILE_LIST), FILE_LIST_HEADER, [
-            [now.isoformat(), "/" + rel, "/".join(local), item["name"], item["url"], item["link_text"]]
+            [now.isoformat(), "/" + rel, "/".join(local), item["name"], item["url"], item["link_text"],
+             item["listed_size"], "" if item["size_bytes"] is None else item["size_bytes"], item["listed_date"]]
             for item in snap["files"]])
 
     def backfill_file_list(self) -> None:
@@ -1287,14 +1569,23 @@ class Archiver:
         """
         target = long_path(self.cfg.dest / FILE_LIST)
         if os.path.exists(target):
-            return
+            try:
+                with open(target, "r", newline="", encoding="utf-8-sig") as handle:
+                    header = next(csv.reader(handle, delimiter=";"), [])
+            except (OSError, UnicodeDecodeError, csv.Error):
+                header = FILE_LIST_HEADER      # unreadable: leave it alone rather than guess
+            if header == FILE_LIST_HEADER:
+                return
+            log.info("%s has the columns of an earlier version: rebuilding it from the page records.", FILE_LIST)
         rows, records = [], 0
         for local, _name, meta in iter_page_records(self.cfg.dest):
             records += 1
             for item in meta["files_listed_not_downloaded"]:
                 if isinstance(item, dict):
+                    listed = item_listing(item, meta)
                     rows.append([meta.get("captured_utc", ""), "/" + meta.get("relative_path", ""), local,
-                                 item.get("name", ""), item.get("url", ""), item.get("link_text", "")])
+                                 item.get("name", ""), item.get("url", ""), item.get("link_text", ""),
+                                 listed[0], "" if listed[1] is None else listed[1], listed[2]])
         if not records:
             return
         rows.sort(key=lambda row: (row[0], row[1]))
@@ -1369,6 +1660,15 @@ class Archiver:
             log.info("Resuming: %d captured, %d queued, %d failed, %d skipped.",
                      len(state.captured), len(state.queue), len(state.failed), len(state.skipped))
         state.origin = {"base_url": self.scope.start_url, "prefix": self.scope.prefix}
+        start = state.round_start()
+        if start:
+            log.info("Carrying on with the recapture started %s: %d pages visited again so far.", start,
+                     sum(1 for rel in state.captured if state.current(state.captured, rel)))
+        elif self.cfg.recapture and state.captured:
+            state.rounds.append({"started_utc": utc_now().isoformat(), "completed_utc": None})
+            log.info("Recapture: every page is visited again. New versions are saved next to the old ones; "
+                     "at the end, _changes_<time>.csv lists what changed.")
+            state.enqueue("")
         if self.cfg.retry_failed:
             for rel in list(state.failed):
                 state.enqueue(rel)
@@ -1386,7 +1686,7 @@ class Archiver:
                 log.info("Reached --max-pages (%d) for this run.", self.cfg.max_pages)
                 break
             rel = state.queue[0]
-            if rel in state.captured or rel in state.skipped:
+            if state.done(rel):
                 state.dequeue()
                 continue
             url = self.scope.absolute(rel)
@@ -1415,7 +1715,7 @@ class Archiver:
         """
         self.unsaved_records = {}
         since = self.state.updated
-        queued = {rel for rel in self.state.queue if rel not in self.state.captured}
+        queued = {rel for rel in self.state.queue if not self.state.done(rel)}
         if not since or not queued:
             return
         for local, name, meta in iter_page_records(self.cfg.dest):
@@ -1463,6 +1763,7 @@ class Archiver:
                 state.captured[rel] = {**entry, "alias_of": outcome.rel}
             for key in (rel, outcome.rel):
                 state.failed.pop(key, None)
+                state.skipped.pop(key, None)   # skipped in an earlier capture, there now
             for child in outcome.subdirs:
                 if len([s for s in child.split("/") if s]) <= self.cfg.max_depth:
                     state.enqueue(child)
@@ -1488,13 +1789,16 @@ class Archiver:
         write_tree(self.cfg.dest)
         log_leftovers(self.cfg.dest)
         self.find_saved_before()
+        self.rehash = ask_yes_no("Re-hash at the end?", REHASH_QUESTION)
         code = 0
         with sync_playwright() as playwright:
             self.session = BrowserSession(playwright, self.cfg)
             try:
                 self.session.start()
                 tor_info = self.check_tor() if (self.cfg.proxy and self.cfg.check_tor) else None
-                self.write_session_record(tor_info)
+                start = self.state.round_start()
+                self.write_session_record(tor_info, extra={"mode": "recapture", "recapture_started_utc": start}
+                                          if start else None)
                 if self.cfg.pause_first:
                     self.session.page.goto(self.scope.start_url, wait_until="domcontentloaded")
                     wait_for_user("Start page open",
@@ -1517,9 +1821,35 @@ class Archiver:
                 except OSError as exc:
                     log.error("Could not save state: %s", exc)
                 self.session.close()
-                write_tree(self.cfg.dest, report=True)
+                self.finish_round()     # first: _changes takes seconds, the re-hashing for the report can take hours
+                tree_at_end(self.cfg.dest, self.rehash)
         self._summary()
         return code
+
+    def finish_round(self) -> None:
+        """Close the recapture in progress once its queue is empty, and write its _changes file.
+
+        Also writes the file of the last recapture if a crash stopped the run between the two.
+        Never stops the run: a failure is only logged.
+        """
+        state = self.state
+        if not state.rounds:
+            return
+        last = state.rounds[-1]
+        if not last.get("completed_utc"):
+            if state.queue:
+                log.info("Recapture not finished: %d pages queued. Run again to carry on (--recapture not needed).",
+                         len(state.queue))
+                return
+            last["completed_utc"] = utc_now().isoformat()
+            try:
+                state.save()
+            except OSError as exc:
+                log.error("Could not save state: %s", exc)
+                return
+        elif os.path.exists(long_path(self.cfg.dest / changes_name(last))):
+            return
+        write_changes(self.cfg.dest, state, last)
 
     def _summary(self) -> None:
         """Log what this run did and what is left."""
@@ -1597,6 +1927,10 @@ class RemoteFile:  # pylint: disable=too-many-instance-attributes
     local_dir: str      # capture folder for that remote folder, "/"-separated
     captured_utc: str
     link_text: str
+    listed_size: str = ""          # size as the listing showed it
+    size_bytes: int | None = None  # the same in bytes, None if the listing showed none
+    listed_date: str = ""          # date as the listing showed it
+    listed_date_iso: str = ""      # the same as YYYY-MM-DD[ HH:MM[:SS]], site time zone unknown
 
 
 class Inventory:
@@ -1643,10 +1977,12 @@ class Inventory:
                     continue
                 name_ = unquote(rel.rsplit("/", 1)[-1])
                 ext = os.path.splitext(name_)[1].lower()
+                size_text, size, date_text, date_iso = item_listing(item, meta)
                 inv.files[rel] = RemoteFile(
                     rel=rel, name=name_, ext=ext if 1 < len(ext) <= 12 else "",
                     folder=rel.rsplit("/", 1)[0] + "/" if "/" in rel else "",
-                    local_dir="", captured_utc=when, link_text=str(item.get("link_text") or ""))
+                    local_dir="", captured_utc=when, link_text=str(item.get("link_text") or ""),
+                    listed_size=size_text, size_bytes=size, listed_date=date_text, listed_date_iso=date_iso)
         for item in inv.files.values():
             item.local_dir = inv.local_folder(item.folder)
         return inv
@@ -1661,6 +1997,26 @@ class Inventory:
         parent = self.local_folder("/".join(segments[:-1]) + "/" if len(segments) > 1 else "")
         name = safe_name(unquote(segments[-1]))
         return f"{parent}/{name}" if parent else name
+
+    def sizes_by(self, keys) -> dict[str, list[int]]:
+        """[files, how many of them show a size, their total bytes] for every key that keys(file) yields.
+
+        keys returns one key (e.g. the extension) or a list of them (e.g. every folder above the file).
+        """
+        totals: dict[str, list[int]] = {}
+        for item in self.files.values():
+            found = keys(item)
+            for key in found if isinstance(found, list) else [found]:
+                entry = totals.setdefault(key, [0, 0, 0])
+                entry[0] += 1
+                if item.size_bytes is not None:
+                    entry[1] += 1
+                    entry[2] += item.size_bytes
+        return totals
+
+    def sizes_below(self) -> dict[str, list[int]]:
+        """For every folder: [files below it, how many of them show a size, their total bytes]."""
+        return self.sizes_by(lambda item: folder_ancestors(item.folder))
 
     def all_folders(self) -> set[str]:
         """Every remote folder: captured ones plus every parent of a listed file."""
@@ -1794,6 +2150,15 @@ def write_tree(dest: Path, download_root: Path | None = None, inventory: "Invent
         write_report(dest, data)
 
 
+def file_status(inv: "Inventory", item: RemoteFile) -> tuple[str, str]:
+    """("listed", "") or, for a file the latest capture of its folder no longer lists, ("unlisted", why)."""
+    page = inv.pages.get(item.folder)
+    latest = str(page[1].get("captured_utc") or "") if page else ""
+    if latest > item.captured_utc:
+        return "unlisted", f"not in the latest listing of its folder ({latest}); last listed {item.captured_utc}"
+    return "listed", ""
+
+
 def _write_tree(dest: Path, download_root: Path,  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
                 inventory: "Inventory | None") -> tuple[str | None, dict, dict | None]:
     """Body of write_tree(). Returns the summary line (None if there is nothing to write yet), the
@@ -1853,7 +2218,7 @@ def _write_tree(dest: Path, download_root: Path,  # pylint: disable=too-many-loc
             if entry.get("alias_of") is not None:
                 row.update(status="alias", reason=f"same page as /{unquote(entry['alias_of'])}",
                            url=entry.get("url") or row["url"], local_folder="/".join(entry.get("local_dir") or []))
-            elif row["status"] != "captured":
+            elif row["status"] != "captured" and rel not in state.failed and rel not in state.skipped:
                 row.update(status="captured", url=entry.get("url") or row["url"],
                            local_folder="/".join(entry.get("local_dir") or []),
                            captured_utc=entry.get("timestamp_utc", ""), reason="page record not found")
@@ -1871,27 +2236,32 @@ def _write_tree(dest: Path, download_root: Path,  # pylint: disable=too-many-loc
             for rel, info in dstate.done[layout].items():
                 downloaded.setdefault(rel, []).append((layout, info))
 
+    below = inv.sizes_below()
     rows: list[tuple[list, list]] = []
     for rel, row in folders.items():
         segments = [x for x in rel.split("/") if x]
+        n_files, n_sized, n_bytes = below.get(rel, [0, 0, 0])
         rows.append((_tree_key(rel, False), [
             "folder", "/" + unquote(rel), ("/" + unquote(_tree_parent(rel))) if segments else "",
             unquote(segments[-1]) if segments else "(start folder)", len(segments),
             row["status"], row["reason"], row["url"], row.get("local_folder", inv.local_folder(rel)),
             row.get("http_status", ""), row.get("captured_utc", ""), row.get("subfolder_count", ""),
             row.get("file_count", ""), row.get("screenshot", ""), row.get("screenshot_sha256", ""),
-            row.get("html_sha256", ""), "", "", "", "", ""]))
+            row.get("html_sha256", ""), "", "", "", "", "",
+            human_size(n_bytes) if n_sized else "", n_bytes if n_sized else "", "", "", n_files, n_sized]))
     for rel, item in inv.files.items():
         done = downloaded.get(rel, [])
         info = done[0][1] if done else {}
         status = "downloaded (" + "+".join(layout for layout, _ in done) + ")" if done else (
             "pending" if rel in pending else "")
         url = scope.absolute(rel) if scope else ""
+        listed, reason = file_status(inv, item)
         rows.append((_tree_key(rel, True), [
             "file", "/" + unquote(rel), "/" + unquote(item.folder), item.name, len(rel.split("/")),
-            "listed", "", url, item.local_dir, "", item.captured_utc, "", "", "", "", "",
+            listed, reason, url, item.local_dir, "", item.captured_utc, "", "", "", "", "",
             status, info.get("local_path", ""), info.get("size", ""), info.get("sha256", ""),
-            info.get("timestamp_utc", "")]))
+            info.get("timestamp_utc", ""), item.listed_size, "" if item.size_bytes is None else item.size_bytes,
+            item.listed_date, item.listed_date_iso, "", ""]))
     rows.sort(key=lambda pair: pair[0])
 
     target = long_path(dest / TREE_FILE)
@@ -1909,10 +2279,146 @@ def _write_tree(dest: Path, download_root: Path,  # pylint: disable=too-many-loc
         by_status[row["status"]] = by_status.get(row["status"], 0) + 1
     n_down = sum(1 for rel in inv.files if rel in downloaded)
     data = {"inv": inv, "state": state, "dstate": dstate, "download_root": download_root, "scope": scope,
-            "folders": folders, "downloaded": downloaded, "pending": pending}
+            "folders": folders, "downloaded": downloaded, "pending": pending, "below": below}
+    _n, n_sized, n_bytes = below.get("", [0, 0, 0])
     return (f"{TREE_FILE}: {len(folders)} folders ("
             + ", ".join(f"{k} {v}" for k, v in sorted(by_status.items(), key=lambda kv: -kv[1]))
-            + f"), {len(inv.files)} files ({n_down} downloaded)."), stats, data
+            + f"), {len(inv.files)} files ({n_down} downloaded)"
+            + (f", {human_size(n_bytes)} listed ({n_sized} of {len(inv.files)} files show a size)" if n_sized else "")
+            + "."), stats, data
+
+
+# --------------------------------------------------------------------------- #
+# Recapture: what changed since the last capture
+# --------------------------------------------------------------------------- #
+CHANGES_HEADER = ["change", "path", "folder", "name", "listed_size", "size_bytes", "listed_date", "listed_date_iso",
+                  "previous_listed_size", "previous_size_bytes", "previous_listed_date", "seen_before_utc",
+                  "seen_now_utc", "note"]
+
+
+def changes_name(rnd: dict) -> str:
+    """File name of the changes found by one recapture: _changes_<its start, UTC>.csv."""
+    start = dt.datetime.fromisoformat(rnd["started_utc"]).astimezone(dt.timezone.utc)
+    return f"_changes_{start.strftime('%Y%m%dT%H%M%SZ')}.csv"
+
+
+def _listed_files(meta: dict) -> dict[str, list]:
+    """{file path below the start path: item_listing()} for every file one page record lists."""
+    prefix = record_prefix(meta)
+    found: dict[str, list] = {}
+    for item in meta.get("files_listed_not_downloaded") or []:
+        if isinstance(item, dict) and item.get("url") and prefix:
+            rel = file_rel_of(str(item["url"]), prefix)
+            if rel is not None:
+                found[rel] = item_listing(item, meta)
+    return found
+
+
+def _not_seen_reason(state: State, folder: str, start: str, now: dict[str, dict]) -> str:
+    """Why a folder captured before has no page record from the recapture that started at `start`."""
+    for table in (state.failed, state.skipped):
+        entry = table.get(folder)
+        if entry and str(entry.get("timestamp_utc") or "") >= start:
+            return f"{entry.get('outcome', 'failed')} in this recapture: {entry.get('reason', '')}"
+    if not folder:
+        return "the start page was not captured in this recapture"
+    parent = _tree_parent(folder)
+    if parent not in now:
+        return "its parent folder was not seen in this recapture either"
+    prefix = record_prefix(now[parent]) or ""
+    linked = {urlsplit(normalize(str(sub))).path for sub in now[parent].get("subfolders") or []}
+    if prefix + folder not in linked:
+        return "no longer linked from its parent folder"
+    return "linked from its parent folder but not visited (e.g. past --max-depth)"
+
+
+def round_changes(dest: Path, state: State, start: str) -> tuple[list[list], dict]:  # pylint: disable=too-many-locals
+    """Rows of the changes file and their counts, for the recapture that started at `start`.
+
+    For every folder, its latest page record from before the recapture is compared with its
+    latest record from the recapture: folders added or not seen again, files added, removed
+    or listed with another size or date. Files of a folder not seen again are "file_not_seen":
+    whether they are gone cannot be told.
+    """
+    before: dict[str, dict] = {}
+    now: dict[str, dict] = {}
+    for _local, _name, meta in iter_page_records(dest):
+        if record_prefix(meta) is None:
+            continue
+        when = str(meta.get("captured_utc") or "")
+        side = now if when >= start else before
+        folder = str(meta.get("relative_path") or "")
+        if folder not in side or when > str(side[folder].get("captured_utc") or ""):
+            side[folder] = meta
+    counts = dict.fromkeys(("folder_added", "folder_not_seen", "file_added", "file_removed", "file_changed",
+                            "file_not_seen", "bytes_added", "bytes_removed"), 0)
+    counts["since"] = max((str(m.get("captured_utc") or "") for m in before.values()), default="")
+    rows: list[list] = []
+    for folder in sorted(before.keys() | now.keys(), key=lambda r: _tree_key(r, False)):
+        old, new = before.get(folder), now.get(folder)
+        seen = [str(m.get("captured_utc") or "") if m else "" for m in (old, new)]
+        if old is None or new is None:
+            change = "folder_added" if old is None else "folder_not_seen"
+            counts[change] += 1
+            rows.append([change, "/" + unquote(folder), "/" + unquote(_tree_parent(folder)) if folder else "",
+                         unquote(folder.rstrip("/").rsplit("/", 1)[-1]) if folder else "(start folder)",
+                         "", "", "", "", "", "", "", *seen,
+                         _not_seen_reason(state, folder, start, now) if new is None else ""])
+        old_files = _listed_files(old) if old else {}
+        new_files = _listed_files(new) if new else {}
+        for rel in sorted(old_files.keys() | new_files.keys(), key=lambda r: _tree_key(r, True)):
+            prev, cur = old_files.get(rel), new_files.get(rel)
+            if prev and cur:
+                if not ((prev[1] is not None and cur[1] is not None and prev[1] != cur[1])
+                        or (prev[2] and cur[2] and prev[2] != cur[2])):
+                    continue
+                change = "file_changed"
+            elif cur:
+                change = "file_added"
+                counts["bytes_added"] += cur[1] or 0
+            else:
+                change = "file_removed" if new else "file_not_seen"
+                counts["bytes_removed"] += (prev[1] or 0) if new else 0
+            counts[change] += 1
+            cur, prev = cur or ["", None, "", ""], prev or ["", None, "", ""]
+            rows.append([change, "/" + unquote(rel), "/" + unquote(_tree_parent(rel)), unquote(rel.rsplit("/", 1)[-1]),
+                         cur[0], "" if cur[1] is None else cur[1], cur[2], cur[3],
+                         prev[0], "" if prev[1] is None else prev[1], prev[2], *seen,
+                         "folder not seen in this recapture" if change == "file_not_seen" else ""])
+    return rows, counts
+
+
+def write_changes(dest: Path, state: State, rnd: dict) -> None:
+    """Write _changes_<start>.csv for a finished recapture and log what it found. Never stops the run."""
+    name = changes_name(rnd)
+    target = long_path(dest / name)
+    try:
+        rows, counts = round_changes(dest, state, rnd["started_utc"])
+        tmp = target + ".tmp"
+        with open(tmp, "w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.writer(handle, delimiter=";")
+            writer.writerow(CHANGES_HEADER)
+            writer.writerows(csv_rows(rows))
+            handle.flush()
+            os.fsync(handle.fileno())
+        replace_with_retry(tmp, target, attempts=3)
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # a side file must not stop the run
+        log.warning("Could not write %s (%s). It is written at the end of the next run.", name, exc)
+        try:
+            os.remove(target + ".tmp")
+        except OSError:
+            pass
+        return
+    line = (f"{name}: since the previous capture (last page {counts['since'] or 'unknown'}): "
+            f"{counts['folder_added']} folders added, {counts['folder_not_seen']} not seen again; "
+            f"{counts['file_added']} files added"
+            + (f" ({human_size(counts['bytes_added'])} listed)" if counts["bytes_added"] else "")
+            + f", {counts['file_removed']} removed"
+            + (f" ({human_size(counts['bytes_removed'])} listed)" if counts["bytes_removed"] else "")
+            + f", {counts['file_changed']} listed with another size or date"
+            + (f", {counts['file_not_seen']} in folders not seen again" if counts["file_not_seen"] else "") + ".")
+    RUN_SUMMARY["changes"] = line
+    log.info("Recapture finished. %s", line)
 
 
 # --------------------------------------------------------------------------- #
@@ -2061,23 +2567,64 @@ def _xml(parent, tag: str, **attrs) -> ET.Element:
     return element
 
 
-def check_file(path: Path, recorded: str | None) -> dict:
+class HashProgress:  # pylint: disable=too-few-public-methods
+    """Files and bytes re-hashed for _report.xml so far; logs how far it is every 10 seconds."""
+
+    def __init__(self, paths: list[Path]):
+        self.files_total, self.bytes_total = len(paths), 0
+        for path in paths:      # sizes only, nothing is read: a quick look, so the log can say how much is left
+            try:
+                self.bytes_total += os.stat(long_path(path), follow_symlinks=False).st_size
+            except OSError:
+                pass
+        self.files = self.bytes = 0
+        self.last = time.monotonic()
+
+    def add(self, size: int) -> None:
+        """Count bytes just read, and log every 10 seconds."""
+        self.bytes += size
+        if time.monotonic() - self.last >= 10:
+            self.last = time.monotonic()
+            log.info("  re-hashing: %d of %d files, %s of %s", self.files, self.files_total,
+                     human_size(self.bytes), human_size(self.bytes_total))
+
+
+def check_file(path: Path, recorded: str | None, progress: HashProgress | None = None) -> dict:
     """Integrity of one saved file against the SHA-256 recorded when it was saved.
 
     integrity is verified, modified, missing, unrecorded (no hash was recorded)
     or link (a link or junction, not followed).
     """
     full = long_path(path)
+    if progress:
+        progress.files += 1
     if os.path.islink(full):
         return {"integrity": "link"}
     if not os.path.isfile(full):
         return {"integrity": "missing"}
-    size, digest = file_sha256(full)
+    size, digest = file_sha256(full, progress.add if progress else None)
     if not recorded:
         verdict = "unrecorded"
     else:
         verdict = "verified" if digest == recorded else "modified"
     return {"size": size, "sha256_now": digest, "integrity": verdict}
+
+
+def tree_at_end(dest: Path, rehash: bool, download_root: Path | None = None,
+                inventory: "Inventory | None" = None) -> None:
+    """End of a capture or download run: _tree.csv always, _report.xml (which re-hashes every saved
+    file) only if the user asked for it at the start of the run."""
+    write_tree(dest, download_root, inventory, report=rehash)
+    if not rehash:
+        report_skipped()
+
+
+def report_skipped() -> None:
+    """Say that _report.xml was left as it was, and how to rebuild it."""
+    line = (f"{REPORT_FILE} not rebuilt and nothing re-hashed, as chosen at the start of this run. Rebuild it "
+            f"offline at any time with --report (menu: Report).")
+    RUN_SUMMARY["report"] = line
+    log.info("%s", line)
 
 
 def write_report(dest: Path, data: dict) -> None:
@@ -2087,7 +2634,7 @@ def write_report(dest: Path, data: dict) -> None:
     try:
         line, problems = _write_report(dest, data)
     except Exception as exc:  # pylint: disable=broad-exception-caught  # a side file must not stop the run
-        log.warning("Could not write %s (%s). It is rebuilt at the end of the next run.", REPORT_FILE, exc)
+        log.warning("Could not write %s (%s). Rebuild it with --report.", REPORT_FILE, exc)
         try:
             os.remove(long_path(dest / (REPORT_FILE + ".tmp")))
         except OSError:
@@ -2113,6 +2660,22 @@ def _session_records(folder: Path) -> list[tuple[str, dict]]:
             record = None
         found.append((name, record if isinstance(record, dict) else {}))
     return found
+
+
+def _files_to_hash(dest: Path, records: dict, inv: Inventory, downloaded: dict, download_root: Path) -> list[Path]:
+    """Every file _write_report() re-hashes, in no particular order: the same choice as its loops make."""
+    paths = []
+    for entries in records.values():
+        for local, _name, meta in entries:
+            for saved in (meta.get("saved_files") or {}).values():
+                if isinstance(saved, dict) and valid_segment(str(saved.get("name") or "")):
+                    paths.append(dest.joinpath(*[s for s in local.split("/") if s], str(saved["name"])))
+    for rel in inv.files:
+        for _layout, info in downloaded.get(rel, []):
+            local_path = str(info.get("local_path") or "")
+            if all(valid_segment(s) for s in local_path.split("/")):
+                paths.append(download_root.joinpath(*local_path.split("/")))
+    return paths
 
 
 def _write_report(dest: Path, data: dict) -> tuple[str, bool]:  # pylint: disable=too-many-locals,too-many-statements
@@ -2143,19 +2706,25 @@ def _write_report(dest: Path, data: dict) -> tuple[str, bool]:  # pylint: disabl
                  layout=record.get("layout"), files_requested=record.get("files_requested"))
 
     summary = _xml(report, "summary")
+    by_ext_el = _xml(report, "by_extension")
+    below: dict = data.get("below") or {}
 
     # Every page record, grouped under its remote folder: the hashes written at capture time
     # compared with the files as they are now.
     records: dict[str, list[tuple[str, str, dict]]] = {}
     for local, name, meta in iter_page_records(dest):
         records.setdefault(str(meta.get("relative_path") or ""), []).append((local, name, meta))
+    downloaded: dict = data["downloaded"]
+    progress = HashProgress(_files_to_hash(dest, records, inv, downloaded, download_root))
     folders_el = _xml(report, "folders")
     for rel in sorted(folders, key=lambda r: _tree_key(r, False)):
         row = folders[rel]
         folder_el = _xml(folders_el, "folder", path="/" + unquote(rel), status=row["status"], reason=row["reason"],
                          url=row["url"], local_folder=row.get("local_folder", ""),
                          http_status=row.get("http_status", ""), captured_utc=row.get("captured_utc", ""),
-                         subfolders=row.get("subfolder_count", ""), files=row.get("file_count", ""))
+                         subfolders=row.get("subfolder_count", ""), files=row.get("file_count", ""),
+                         files_below=below.get(rel, [0])[0],
+                         bytes_below=below[rel][2] if below.get(rel, [0, 0])[1] else "")
         for local, name, meta in sorted(records.get(rel, []), key=lambda r: str(r[2].get("captured_utc") or "")):
             local_path = dest.joinpath(*[s for s in local.split("/") if s])
             record_el = _xml(folder_el, "record", file="/".join(x for x in (local, name) if x),
@@ -2170,17 +2739,18 @@ def _write_report(dest: Path, data: dict) -> tuple[str, bool]:  # pylint: disabl
                 if not valid_segment(file_name):
                     attrs["integrity"] = "invalid_path"
                 else:
-                    attrs.update(check_file(local_path / file_name, saved.get("sha256")))
+                    attrs.update(check_file(local_path / file_name, saved.get("sha256"), progress))
                 tally[attrs["integrity"]] += 1
                 _xml(record_el, "artifact", **attrs)
 
     # Every file the listings showed, with the downloads made of it.
-    downloaded: dict = data["downloaded"]
     files_el = _xml(report, "files")
     for rel in sorted(inv.files, key=lambda r: _tree_key(r, True)):
         item = inv.files[rel]
         file_el = _xml(files_el, "file", path="/" + unquote(rel), folder="/" + unquote(item.folder),
-                       name=item.name, ext=item.ext, listed_utc=item.captured_utc,
+                       name=item.name, ext=item.ext, status=file_status(inv, item)[0], listed_utc=item.captured_utc,
+                       listed_size=item.listed_size, size_bytes=item.size_bytes,
+                       listed_date=item.listed_date, listed_date_iso=item.listed_date_iso,
                        url=scope.absolute(rel) if scope else "",
                        download="pending" if rel in data["pending"] and rel not in downloaded else "")
         for layout, info in downloaded.get(rel, []):
@@ -2190,7 +2760,7 @@ def _write_report(dest: Path, data: dict) -> tuple[str, bool]:  # pylint: disabl
             if not all(valid_segment(s) for s in local_path.split("/")):
                 attrs["integrity"] = "invalid_path"
             else:
-                attrs.update(check_file(download_root.joinpath(*local_path.split("/")), info.get("sha256")))
+                attrs.update(check_file(download_root.joinpath(*local_path.split("/")), info.get("sha256"), progress))
             tally[attrs["integrity"]] += 1
             _xml(file_el, "download", **attrs)
 
@@ -2199,11 +2769,18 @@ def _write_report(dest: Path, data: dict) -> tuple[str, bool]:  # pylint: disabl
     for item in leftovers:
         _xml(incomplete_el, "item", path=item["path"], reason=item["reason"])
 
+    by_ext = inv.sizes_by(lambda item: item.ext)
+    for ext, (n_files, n_sized, n_bytes) in sorted(by_ext.items(), key=lambda kv: (-kv[1][2], -kv[1][0], kv[0])):
+        _xml(by_ext_el, "ext", name=ext or "(none)", files=n_files, files_with_size=n_sized,
+             bytes=n_bytes if n_sized else "", size=human_size(n_bytes) if n_sized else "")
+
     by_status: dict[str, int] = {}
     for row in folders.values():
         by_status[row["status"]] = by_status.get(row["status"], 0) + 1
+    all_files, all_sized, all_bytes = below.get("", [len(inv.files), 0, 0])
     for key, value in [("folders", len(folders)), *sorted(by_status.items()),
-                       ("files_listed", len(inv.files)),
+                       ("files_listed", all_files), ("files_with_size", all_sized),
+                       ("listed_bytes", all_bytes), ("listed_size", human_size(all_bytes)),
                        ("files_downloaded", sum(1 for rel in inv.files if rel in downloaded)),
                        *((f"artifacts_{k}", v) for k, v in tally.items()),
                        ("incomplete", len(leftovers))]:
@@ -2228,6 +2805,35 @@ def _write_report(dest: Path, data: dict) -> tuple[str, bool]:  # pylint: disabl
     return line, bool(problems)
 
 
+def inline_problem(headers: dict, body: bytes, item: RemoteFile) -> str | None:
+    """Why the body of a file shown in the tab is not the file, or None if nothing says so.
+
+    A browser with a PDF viewer (headed Chromium, Chrome) shows a PDF instead of downloading it,
+    and the body Playwright returns is then the viewer's own HTML page, about 600 bytes, while the
+    headers still describe the PDF. Two signs of that, or of anything like it:
+    - the body is not as long as the Content-Length the server announced (only checked when the
+      response is not compressed: Content-Length then counts the compressed bytes);
+    - the server said it was not HTML, yet the body is an HTML document.
+    """
+    length = ascii_int(headers.get("content-length", ""))
+    encoding = headers.get("content-encoding", "").strip().lower()
+    if length is not None and encoding in ("", "identity") and len(body) != length:
+        return f"the server announced {length} bytes but the browser gave {len(body)}"
+    content_type = headers.get("content-type", "").lower()
+    if ("html" not in content_type and item.ext not in HTML_EXTS
+            and body.lstrip(b"\xef\xbb\xbf \t\r\n")[:14].lower() == b"<!doctype html"):
+        return f"the server sent {content_type or 'no content type'} but the browser gave an HTML page"
+    return None
+
+
+def listing_mismatch(item: RemoteFile, size: int) -> str | None:
+    """Note for a downloaded file under half or over twice the size its listing showed, else None."""
+    listed = item.size_bytes
+    if not listed or size * 2 >= listed and size <= listed * 2:
+        return None
+    return f"size differs from listing (listed {item.listed_size}, got {size} bytes)"
+
+
 class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
     """Downloads chosen files over Tor. Files are only written to disk: never opened, run or extracted."""
 
@@ -2243,6 +2849,7 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
         self.dstate = DownloadState.load(self.root)
         self.stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
         self.incoming_before: set[str] = set()
+        self.rehash = False
 
     def run(self) -> int:
         """Download every requested file that is not done yet. Returns the process exit code."""
@@ -2264,6 +2871,7 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
             return 0
         log.info("Download: %d files, layout '%s', into %s, from %s", len(todo), req.layout,
                  self.root, self.scope.start_url)
+        self.rehash = ask_yes_no("Re-hash at the end?", REHASH_QUESTION)
         incoming = self.root / INCOMING_DIR
         make_private_dirs(self.root, incoming)
         ensure_inside(self.root, incoming)
@@ -2282,9 +2890,8 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
                     wait_for_user("Start page open",
                                   "The start page is open in the browser. Once the site lets you in, "
                                   "confirm to start downloading (JavaScript will then be switched off).")
-                    self.session.remember_storage()
-                    self.session.downloads = True
-                    self.session.restart()
+                    self.follow_address_after_captcha()
+                    self.headless_after_captcha()
                 self.download_all(todo)
             except KeyboardInterrupt:
                 log.warning("Stopped by user. Progress saved; run the download again to resume.")
@@ -2295,13 +2902,16 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
             except DiskFull as exc:
                 log.error("%s. Progress saved; free some space and run the download again.", exc)
                 code = 4
+            except SessionExpired as exc:
+                log.error("%s", exc)
+                code = 5
             finally:
                 try:
                     self.dstate.save()
                 except OSError as exc:
                     log.error("Could not save download state: %s", exc)
                 self.session.close()
-                write_tree(self.cfg.dest, self.root, self.inventory, report=True)
+                tree_at_end(self.cfg.dest, self.rehash, download_root=self.root, inventory=self.inventory)
         left = len(self.dstate.pending["files"])
         lines = [f"This run: {', '.join(f'{k}={v}' for k, v in sorted(self.counts.items())) or 'no files processed'}",
                  f"Manifest: {self.root / DOWNLOAD_MANIFEST}"]
@@ -2312,9 +2922,67 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
         RUN_SUMMARY.update(lines=lines, complete=not left)
         return code
 
+    def follow_address_after_captcha(self) -> None:
+        """--pause-first: if the captcha left the browser on another address, offer to download from there.
+
+        Some sites send you, once through, to a new address (another host, or another first part of
+        the path) under which the tree is the same. If the user agrees, files are looked for below it.
+        When the page is a folder of the capture rather than the start page, that folder's path is
+        taken off the end, so that .../new/HR/ gives .../new/ as the start address.
+        """
+        try:
+            here = normalize(self.session.page.url)
+            query = urlsplit(self.session.page.url).query
+        except (PWError, ValueError):
+            return
+        if urlsplit(here).scheme not in ("http", "https") or not urlsplit(here).netloc:
+            return
+        scope = Scope(here)
+        for folder in sorted(self.inventory.folders, key=len, reverse=True):
+            if folder and scope.prefix.endswith("/" + folder):
+                scope = Scope(urlunsplit((scope.scheme, scope.netloc, scope.prefix[:-len(folder)], "", "")))
+                break
+        if (scope.netloc, scope.prefix) == (self.scope.netloc, self.scope.prefix):
+            return
+        log.warning("After the captcha the browser is on %s, not on %s.", printable(here), self.scope.start_url)
+        if query:
+            log.warning("That address ends with a query string (?%s). It is not carried over to the downloads: if "
+                        "the site needs it, the run stops after two files.", printable(query[:100]))
+        if not ask_yes_no("New address", f"After the captcha the browser is on\n{here}\n\nLook for the files below\n"
+                                         f"{scope.start_url}\ninstead of\n{self.scope.start_url}?"):
+            log.info("Keeping %s as the start address.", self.scope.start_url)
+            return
+        self.scope = scope
+        self.cfg.url = scope.start_url
+        log.info("Files are now looked for below %s.", scope.start_url)
+
+    def headless_after_captcha(self) -> None:
+        """--pause-first: once the user is through, carry the session over to a browser without a window.
+
+        A visible Chromium opens PDFs in its viewer instead of downloading them. The cookies and
+        storage of the window are kept, and so is its user agent: a captcha cookie is often tied to
+        the user agent it was issued to, and a headless Chromium would otherwise say HeadlessChrome.
+        """
+        session = self.session
+        session.remember_storage()
+        try:
+            session.user_agent = session.page.evaluate("navigator.userAgent")
+        except PWError as exc:
+            log.warning("Could not read the browser's user agent (%s); the site may ask for the captcha again.", exc)
+        log.info("Closing the window and carrying on without one, with the same cookies and user agent.")
+        session.close()
+        session.downloads = True
+        session.headless = True
+        session.start()
+
     def download_all(self, todo: list[str]) -> None:
-        """Work through the list, saving state after every file."""
+        """Work through the list, saving state after every file.
+
+        With --pause-first, two files in a row answered with an HTML page mean that the captcha session
+        has expired: the run stops (SessionExpired) rather than going through the list for nothing.
+        """
         not_done: list[str] = []
+        html_answers = 0
         for i, rel in enumerate(todo, 1):
             item = self.inventory.files[rel]
             url = self.scope.absolute(rel)
@@ -2328,6 +2996,13 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
                 not_done.append(rel)
             self.dstate.pending["files"] = not_done + todo[i:]
             self.dstate.save()
+            html = outcome.kind in ("suspect", "denied") and "html" in str((outcome.info or {}).get("content_type"))
+            html_answers = html_answers + 1 if html else 0
+            if self.cfg.pause_first and html_answers >= 2:
+                raise SessionExpired(
+                    "The site answered the last two files with an HTML page instead of the file: the captcha session "
+                    "has probably expired. Nothing wrong was saved and progress is saved; run the download again "
+                    "with --pause-first and solve the captcha again. Files left are preselected.")
             time.sleep(self.cfg.delay)
 
     def download_one(self, item: RemoteFile, url: str) -> Outcome:
@@ -2388,6 +3063,8 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
         body = resp.body()
         if len(body) > MAX_INLINE_BYTES:
             return too_big
+        if problem := inline_problem(resp.headers, body, item):
+            return Outcome("suspect", f"{problem}; not saved", info=info)
 
         def write_body(path: str) -> None:
             with open(path, "xb") as handle:
@@ -2503,6 +3180,10 @@ class Downloader(Archiver):  # pylint: disable=too-many-instance-attributes
         info = outcome.info or {}
         now = utc_now().isoformat()
         layout = self.request.layout
+        note = listing_mismatch(item, info["size"]) if outcome.kind == "ok" else None
+        if note:      # kept: the listing may be wrong, but the file deserves a look
+            outcome.reason = note
+            log.warning("  %s: %s", item.rel, note)
         append_csv(long_path(self.root / DOWNLOAD_MANIFEST), MANIFEST_HEADER, [[
             now, item.rel, info.get("url_used", url), layout, info.get("local_path", ""), info.get("size", ""),
             info.get("sha256", ""), info.get("content_type", ""), info.get("http_status", ""),
@@ -2565,6 +3246,7 @@ class SelectionWindow:  # pylint: disable=too-many-instance-attributes
                 self.total[anc] += 1
                 if rel in self.selected:
                     self.chosen[anc] += 1
+        self.below = inventory.sizes_below()
         for lst in self.subfolders.values():
             lst.sort(key=str.lower)
         for lst in self.files_in.values():
@@ -2625,13 +3307,17 @@ class SelectionWindow:  # pylint: disable=too-many-instance-attributes
         """Tree of folders and files with a checkbox image on every row."""
         frame = ttk.Frame(self.win)
         frame.pack(fill="both", expand=True, padx=8)
-        self.tree = ttk.Treeview(frame, columns=("files", "type", "status"), selectmode="browse")
+        self.tree = ttk.Treeview(frame, columns=("files", "size", "date", "type", "status"), selectmode="browse")
         self.tree.heading("#0", text="Name (click the box to tick)")
         self.tree.heading("files", text="Files")
+        self.tree.heading("size", text="Size (as listed)")
+        self.tree.heading("date", text="Date (as listed)")
         self.tree.heading("type", text="Type")
         self.tree.heading("status", text="Already downloaded")
-        self.tree.column("#0", width=640)
-        self.tree.column("files", width=90, anchor="e")
+        self.tree.column("#0", width=430)
+        self.tree.column("files", width=70, anchor="e")
+        self.tree.column("size", width=110, anchor="e")
+        self.tree.column("date", width=140)
         self.tree.column("type", width=90)
         self.tree.column("status", width=140)
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
@@ -2665,7 +3351,7 @@ class SelectionWindow:  # pylint: disable=too-many-instance-attributes
         iid = self._new_id(("d", folder))
         label = "/" if not folder else unquote(folder.rstrip("/").rsplit("/", 1)[-1]) + "/"
         self.tree.insert(parent, "end", iid=iid, text=" " + label, image=self.images[self._folder_state(folder)],
-                         values=(self.total[folder], "", ""), open=not folder)
+                         values=(self.total[folder], self._folder_size(folder), "", "", ""), open=not folder)
         if not folder:
             self._fill(iid, folder)
         elif self.subfolders[folder] or self.files_in[folder]:
@@ -2680,7 +3366,15 @@ class SelectionWindow:  # pylint: disable=too-many-instance-attributes
             fid = self._new_id(("f", rel))
             self.tree.insert(iid, "end", iid=fid, text=" " + item.name,
                              image=self.images[1 if rel in self.selected else 0],
-                             values=("", item.ext, "yes" if rel in self.done else ""))
+                             values=("", item.listed_size, item.listed_date, item.ext,
+                                     "yes" if rel in self.done else ""))
+
+    def _folder_size(self, folder: str) -> str:
+        """Total size of the files below a folder, marked when some of them show no size."""
+        n_files, n_sized, n_bytes = self.below.get(folder, [0, 0, 0])
+        if not n_sized:
+            return ""
+        return human_size(n_bytes) + ("" if n_sized == n_files else " +?")
 
     def on_open(self, _event=None) -> None:
         """A folder was opened: replace its placeholder with its content."""
@@ -2739,7 +3433,13 @@ class SelectionWindow:  # pylint: disable=too-many-instance-attributes
             ext = self.inv.files[rel].ext or "(none)"
             by_ext[ext] = by_ext.get(ext, 0) + 1
         top = ", ".join(f"{e} {n}" for e, n in sorted(by_ext.items(), key=lambda kv: -kv[1])[:6])
-        self.status.set(f"Selected: {len(self.selected)} of {len(self.inv.files)} files"
+        sizes = [self.inv.files[rel].size_bytes for rel in self.selected]
+        known = [size for size in sizes if size is not None]
+        size_note = ""
+        if known:
+            size_note = f", {human_size(sum(known))}" + (
+                f" (+{len(sizes) - len(known)} files with no size shown)" if len(known) < len(sizes) else "")
+        self.status.set(f"Selected: {len(self.selected)} of {len(self.inv.files)} files{size_note}"
                         + (f"   ({top}{', ...' if len(by_ext) > 6 else ''})" if top else ""))
 
     def apply_filter(self, state: bool) -> None:
@@ -2947,6 +3647,9 @@ def build_parser() -> argparse.ArgumentParser:
     add("--extensionless-dirs", action="store_true",
         help="treat in-scope links with no trailing slash and no extension as folders")
     add("--no-retry-failed", action="store_true", help="do not retry pages that failed in earlier runs")
+    add("--recapture", action="store_true",
+        help="visit every page again, also those already captured, and save the new versions next to the old "
+             "ones; at the end, _changes_<time>.csv lists what was added or removed since the last capture")
     add("--skip-tor-check", action="store_true", help="do not query check.torproject.org at startup")
     add("--tor-wait-max", type=int, default=900,
         help="seconds to wait for Tor to come back before stopping (default 900)")
@@ -2958,11 +3661,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="download mode: tree = rebuild the folders 1:1, flat = all files in one folder (default tree)")
     add("--download-dir", help=f"download mode: download folder (default {DOWNLOAD_DIR} inside --dest)")
     add("--redownload", action="store_true", help="download mode: download again files already downloaded")
+    add("--report", action="store_true",
+        help="only rebuild _tree.csv and _report.xml from --dest, re-hashing every saved file; offline, no Tor")
     return parser
 
 
 # Options that only make sense in one of the two modes; the menu shows each form with its own.
-CAPTURE_ONLY = {"max_depth", "max_pages", "no_js", "extensionless_dirs", "no_retry_failed"}
+CAPTURE_ONLY = {"max_depth", "max_pages", "no_js", "extensionless_dirs", "no_retry_failed", "recapture"}
 DOWNLOAD_ONLY = {"selection", "layout", "download_dir", "redownload"}
 MENU_HELP = {   # wording for the download form, where the generic help would mislead
     "dest": "output folder of an earlier capture",
@@ -3000,6 +3705,9 @@ def menu(parser: argparse.ArgumentParser) -> list[str] | None:  # pylint: disabl
             ("Download files from a capture", "download",
              "Open an earlier capture, choose files by folder, type or name, and download only those.\n"
              "Files are only saved: never opened, run or extracted."),
+            ("Report", "report",
+             "Hash every saved file again and rebuild _report.xml and _tree.csv.\n"
+             "No Tor needed: nothing is fetched from the site."),
         ]
         for row, (label, mode, text) in enumerate(choices, 1):
             ttk.Button(frame, text=label, width=30, command=lambda m=mode: show_form(m)).grid(
@@ -3008,11 +3716,13 @@ def menu(parser: argparse.ArgumentParser) -> list[str] | None:  # pylint: disabl
 
     def show_form(mode: str) -> None:  # pylint: disable=too-many-statements,too-many-locals
         frame = clear()
-        title = "Capture" if mode == "capture" else "Download files from a capture"
+        title = {"capture": "Capture", "download": "Download files from a capture",
+                 "report": "Report (offline: re-hash every saved file)"}[mode]
         ttk.Label(frame, text=title, font=("TkDefaultFont", 11, "bold")).grid(
             row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
-        hidden = {"help", "download"} | (DOWNLOAD_ONLY if mode == "capture" else CAPTURE_ONLY)
-        actions = [a for a in parser._actions if a.dest not in hidden]  # pylint: disable=protected-access
+        hidden = {"help", "download", "report"} | (DOWNLOAD_ONLY if mode == "capture" else CAPTURE_ONLY)
+        actions = [a for a in parser._actions  # pylint: disable=protected-access
+                   if (a.dest in ("dest", "download_dir") if mode == "report" else a.dest not in hidden)]
         actions.sort(key=lambda a: a.nargs == 0)   # text fields first, checkboxes after
         fields: dict[str, tuple] = {}
         row = 1
@@ -3048,7 +3758,7 @@ def menu(parser: argparse.ArgumentParser) -> list[str] | None:  # pylint: disabl
             row += 1
 
         def start() -> None:
-            argv = ["--download"] if mode == "download" else []
+            argv = {"download": ["--download"], "report": ["--report"]}.get(mode, [])
             for flag, (action, var) in fields.items():
                 value = var.get()
                 if action.nargs == 0:
@@ -3056,7 +3766,7 @@ def menu(parser: argparse.ArgumentParser) -> list[str] | None:  # pylint: disabl
                         argv.append(flag)
                 elif value.strip() and value.strip() != str(action.default):
                     argv += [flag, value.strip()]
-            url = fields["--url"][1].get().strip()
+            url = fields["--url"][1].get().strip() if "--url" in fields else ""
             if url or mode == "capture":    # download mode may leave it for the selection window
                 parts = urlsplit(url)
                 if parts.scheme not in ("http", "https") or not parts.netloc:
@@ -3069,7 +3779,7 @@ def menu(parser: argparse.ArgumentParser) -> list[str] | None:  # pylint: disabl
             if not dest:
                 messagebox.showerror("Output folder", "Choose an output folder.")
                 return
-            if mode == "download" and not os.path.isdir(dest):
+            if mode in ("download", "report") and not os.path.isdir(dest):
                 messagebox.showerror("Output folder", "That folder does not exist. Choose the output folder "
                                      "of an earlier capture.")
                 return
@@ -3118,7 +3828,7 @@ def main() -> int:
         if exc.code not in (None, 0) and not isinstance(exc.code, int):
             log.error("%s", exc.code)
         code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
-    return finish(code, from_menu, dest, "download" if args.download else "capture")
+    return finish(code, from_menu, dest, "report" if args.report else "download" if args.download else "capture")
 
 
 def run_mode(args: argparse.Namespace, dest: Path, from_menu: bool) -> int:
@@ -3132,6 +3842,8 @@ def run_mode(args: argparse.Namespace, dest: Path, from_menu: bool) -> int:
 
 def _run_mode(args: argparse.Namespace, dest: Path, from_menu: bool) -> int:
     """Body of run_mode()."""
+    if args.report:
+        return report_main(args, dest)
     if args.download:
         return download_main(args, dest)
     url = ask_url(args.url, confirm_clearnet=not from_menu)
@@ -3145,6 +3857,19 @@ def _run_mode(args: argparse.Namespace, dest: Path, from_menu: bool) -> int:
     return Archiver(cfg).run()
 
 
+def report_main(args: argparse.Namespace, dest: Path) -> int:
+    """--report: rebuild _tree.csv and _report.xml from the output folder. Offline: no Tor, no browser."""
+    log.info("ransomware_leak_site_snapshot %s | report only, offline | output: %s", __version__, dest)
+    root = Path(args.download_dir) if args.download_dir else dest / DOWNLOAD_DIR
+    log_leftovers(dest)
+    write_tree(dest, root, report=True)
+    if not RUN_SUMMARY["tree"]:
+        log.error("No capture found in %s. Point --dest at the output folder of a capture.", dest)
+        return 1
+    RUN_SUMMARY.update(lines=[], complete=bool(RUN_SUMMARY["report"]))
+    return 0 if RUN_SUMMARY["report"] else 1
+
+
 def make_config(args: argparse.Namespace, url: str, dest: Path, port: int) -> Config:
     """Run settings from the parsed options."""
     return Config(
@@ -3154,7 +3879,7 @@ def make_config(args: argparse.Namespace, url: str, dest: Path, port: int) -> Co
         headed=args.headed or args.pause_first, pause_first=args.pause_first,
         no_js=args.no_js, extensionless_dirs=args.extensionless_dirs,
         retry_failed=not args.no_retry_failed, check_tor=not args.skip_tor_check,
-        tor_wait_max=args.tor_wait_max,
+        tor_wait_max=args.tor_wait_max, recapture=args.recapture,
     )
 
 
@@ -3194,7 +3919,7 @@ def download_main(args: argparse.Namespace, dest: Path) -> int:
                                   args.redownload, pending).run()
         if request is None:
             log.info("Selection window closed; nothing downloaded.")
-            write_tree(dest, root, inventory, report=True)
+            write_tree(dest, root, inventory)
             return 0
     port = args.tor_port or find_tor_port(args.tor_host)
     if not port:
@@ -3211,7 +3936,7 @@ def finish(code: int, from_menu: bool, dest: Path, mode: str) -> int:
     then keep the console open so the log can be read."""
     if not from_menu:
         return code
-    what = "Capture" if mode == "capture" else "Download"
+    what = {"capture": "Capture", "download": "Download", "report": "Report"}[mode]
     if code == 0 and RUN_SUMMARY["complete"]:
         kind, head = "info", f"{what} finished."
     elif code == 0 and RUN_SUMMARY["lines"]:
@@ -3225,9 +3950,12 @@ def finish(code: int, from_menu: bool, dest: Path, mode: str) -> int:
     elif code == 4:
         kind, head = "error", f"{what} stopped: the disk is almost full. Progress is saved: free some space and run " \
                               f"it again."
+    elif code == 5:
+        kind, head = "error", f"{what} stopped: the site asks for the captcha again. Progress is saved: run it again " \
+                              f"with --pause-first."
     else:
         kind, head = "error", f"{what} stopped before finishing. The console and the log say why."
-    extra = [line for line in (RUN_SUMMARY["tree"], RUN_SUMMARY["report"]) if line]
+    extra = [line for line in (RUN_SUMMARY["tree"], RUN_SUMMARY["report"], RUN_SUMMARY["changes"]) if line]
     message = "\n\n".join([head, "\n".join(RUN_SUMMARY["lines"] + extra),
                            f"Log: {dest / LOG_FILE}"]
                           ).replace("\n\n\n\n", "\n\n")
