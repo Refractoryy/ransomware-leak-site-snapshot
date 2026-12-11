@@ -141,7 +141,7 @@ log = logging.getLogger("ransomware_leak_site_snapshot")
 # run then appear as dialog boxes instead of in the console.
 GUI_PROMPTS = False
 # Filled at the end of a capture or download, shown in the closing pop-up.
-RUN_SUMMARY: dict = {"lines": [], "complete": False, "tree": "", "report": "", "changes": ""}
+RUN_SUMMARY: dict = {"lines": [], "complete": False, "stuck": False, "tree": "", "report": "", "changes": ""}
 
 
 def _dialog(show):
@@ -1871,12 +1871,17 @@ class Archiver:
         lines = [f"This run: {', '.join(f'{k}={v}' for k, v in sorted(self.counts.items())) or 'no pages processed'}",
                  f"Total: {len(state.captured)} captured, {len(state.queue)} queued, "
                  f"{len(state.failed)} failed, {len(state.skipped)} skipped."]
+        # Nothing queued and failed pages left out on purpose: running again with the same options changes nothing.
+        stuck = not state.queue and bool(state.failed) and not self.cfg.retry_failed
+        if stuck:
+            lines.append(f"{len(state.failed)} failed pages were not retried, because --no-retry-failed is set. "
+                         f"Run again without it to retry them.")
         for line in lines:
             log.info(line)
         complete = not state.queue and not state.failed
         if complete:
             log.info("Capture complete.")
-        RUN_SUMMARY.update(lines=lines, complete=complete)
+        RUN_SUMMARY.update(lines=lines, complete=complete, stuck=stuck)
 
     def write_session_record(self, tor_info: dict | None, folder: Path | None = None,
                              extra: dict | None = None) -> None:
@@ -3953,6 +3958,9 @@ def finish(code: int, from_menu: bool, dest: Path, mode: str) -> int:
     what = {"capture": "Capture", "download": "Download", "report": "Report"}[mode]
     if code == 0 and RUN_SUMMARY["complete"]:
         kind, head = "info", f"{what} finished."
+    elif code == 0 and RUN_SUMMARY["stuck"]:
+        kind, head = "warning", f"{what} finished, except for the failed pages: --no-retry-failed is set, so they " \
+                                f"were not tried again. Run it again without that option to retry them."
     elif code == 0 and RUN_SUMMARY["lines"]:
         kind, head = "warning", f"{what} stopped with work left. Run it again on the same folder to carry on."
     elif code == 0:
