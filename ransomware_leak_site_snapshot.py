@@ -916,12 +916,12 @@ def listing_details(html: str, page_url: str) -> dict[str, list]:
 
 
 def human_size(size: int) -> str:
-    """Bytes as a short figure in powers of 1024: 512 bytes, 1.5 KB, 340.2 GB."""
+    """Bytes as a short figure in decimal (SI) units, 1 GB = 10^9 bytes: 512 bytes, 1.5 KB, 340.2 GB."""
     value = float(size)
     for unit in ("bytes", "KB", "MB", "GB", "TB"):
-        if value < 1024 or unit == "TB":
+        if value < 1000 or unit == "TB":
             return f"{size} bytes" if unit == "bytes" else f"{value:.1f} {unit}"
-        value /= 1024
+        value /= 1000
     return f"{size} bytes"     # not reached
 
 

@@ -1,15 +1,17 @@
-# Python
-__pycache__/
-*.py[cod]
+# WHITELIST: everything is ignored except the project files listed below.
+# Captures, downloads and exports may hold leaked data and are written into
+# folders named after the remote site, so no list of names can cover them.
+# To add a new project file, add a "!/name" line here on purpose.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/ransomware_leak_site_snapshot.py
 
-# Virtual environments and local test environments
-.venv/
-venv/
-env/
-.env
+# Second layer: never commit these, even if the whitelist above is changed
+# or a file is added with a path that matches it.
 
-# Output of the tool, in case it is run inside the repository folder.
-# Captures and downloads may hold leaked data: they must never be committed.
+# Output of the tool
 __page*
 _capture_*
 _capture.log
@@ -19,7 +21,111 @@ _records_cache.json
 _report.xml
 _session_*.json
 _selections/
+_incoming/
 __downloads/
 _download_*
 *.part
 *.tmp
+*.crdownload
+
+# Exports and data (Excel, CSV, databases, reports)
+*.xlsx
+*.xlsm
+*.xls
+*.ods
+*.csv
+*.tsv
+*.db
+*.sqlite
+*.sqlite3
+*.mdb
+*.accdb
+*.sql
+*.bak
+*.dump
+*.log
+
+# Documents, pictures and pages from captures
+*.pdf
+*.doc
+*.docx
+*.ppt
+*.pptx
+*.msg
+*.eml
+*.pst
+*.ost
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.webp
+*.html
+*.htm
+*.mhtml
+*.har
+
+# Archives and disk images
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+*.tgz
+*.bz2
+*.xz
+*.iso
+*.img
+*.vhd
+*.vhdx
+*.vmdk
+
+# Executables and scripts that may come from a leak site
+*.exe
+*.dll
+*.msi
+*.bat
+*.cmd
+*.ps1
+*.vbs
+*.js
+*.jar
+*.lnk
+*.scr
+
+# Secrets and credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+*.ovpn
+id_rsa*
+id_ed25519*
+credentials*
+secrets*
+
+# Browser profiles, Tor and proxy configuration
+playwright-profile/
+.playwright/
+*.torrc
+torrc
+
+# Python, virtual environments, tools and editors
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
